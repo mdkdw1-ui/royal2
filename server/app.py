@@ -141,6 +141,38 @@ class ZeroMistakeServerEngine:
         return theta * pitch / (2.0 * math.pi)
 
     @staticmethod
+    def _invalidate_match3(grid):
+        rows = len(grid)
+        cols = len(grid[0])
+        kill = [[False] * cols for _ in range(rows)]
+        for r in range(rows):
+            c = 0
+            while c < cols:
+                v = grid[r][c]
+                e = c
+                while v >= 0 and e + 1 < cols and grid[r][e + 1] == v:
+                    e += 1
+                if v >= 0 and e - c + 1 >= 3:
+                    for k in range(c, e + 1):
+                        kill[r][k] = True
+                c = e + 1
+        for c in range(cols):
+            r = 0
+            while r < rows:
+                v = grid[r][c]
+                e = r
+                while v >= 0 and e + 1 < rows and grid[e + 1][c] == v:
+                    e += 1
+                if v >= 0 and e - r + 1 >= 3:
+                    for k in range(r, e + 1):
+                        kill[k][c] = True
+                r = e + 1
+        for r in range(rows):
+            for c in range(cols):
+                if kill[r][c]:
+                    grid[r][c] = -1
+
+    @staticmethod
     def _has_existing_match3(grid: np.ndarray) -> bool:
         rows, cols = grid.shape
         for r in range(rows):
@@ -251,7 +283,7 @@ class ZeroMistakeServerEngine:
 
         if best_coarse_hits < 6:
             with self.lock:
-                self.prev_moves = []
+                pass  # keep prev_moves on transient failure
             self._render_debug(work_bgr, [], [], None, f"NO BOARD hits={best_coarse_hits}")
             return {"moving": False, "moves": [], "gems": [], "rows": 0, "cols": 0}
 
@@ -355,7 +387,7 @@ class ZeroMistakeServerEngine:
 
         if len(verified_gems) < 8:
             with self.lock:
-                self.prev_moves = []
+                pass  # keep prev_moves on transient failure
             self._render_debug(work_bgr, verified_gems, rejected_debug, None, f"gems<8 ({len(verified_gems)})")
             return {"moving": False, "moves": [], "gems": [], "rows": 0, "cols": 0}
 
@@ -390,7 +422,7 @@ class ZeroMistakeServerEngine:
 
         if len(snapped) < 8:
             with self.lock:
-                self.prev_moves = []
+                pass  # keep prev_moves on transient failure
             self._render_debug(work_bgr, verified_gems, rejected_debug, None, "snap<8")
             return {"moving": False, "moves": [], "gems": [], "rows": 0, "cols": 0}
 
@@ -414,7 +446,7 @@ class ZeroMistakeServerEngine:
                 best_cell_score[r, c] = g["score"]
 
         raw_moves = []
-        if not self._has_existing_match3(color_grid):
+        if (self._invalidate_match3(color_grid) or True):
             origin_x = phase_x + min_c * pitch_x
             origin_y = phase_y + min_r * pitch_y
 
