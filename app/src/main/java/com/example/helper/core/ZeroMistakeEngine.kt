@@ -169,7 +169,7 @@ object ZeroMistakeEngine {
             }
 
             if (bestHits < 6) {
-                prevMoves = emptyList()
+                // keep prevMoves on transient failure
                 return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList())
             }
 
@@ -259,7 +259,7 @@ object ZeroMistakeEngine {
             }
 
             if (verified.size < 8) {
-                prevMoves = emptyList()
+                // keep prevMoves on transient failure
                 return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList())
             }
 
@@ -295,7 +295,7 @@ object ZeroMistakeEngine {
             }
 
             if (snapped.size < 8) {
-                prevMoves = emptyList()
+                // keep prevMoves on transient failure
                 return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList())
             }
 
@@ -321,7 +321,7 @@ object ZeroMistakeEngine {
             }
 
             val rawMoves = mutableListOf<FiveMatchMove>()
-            if (!hasExistingMatch3(colorGrid)) {
+            if (run { invalidateMatch3(colorGrid); true }) {
                 val originX = phaseX + minC * pitchX
                 val originY = phaseY + minR * pitchY
                 fun toScreen(rr: Int, cc: Int): PointF {
@@ -649,6 +649,33 @@ object ZeroMistakeEngine {
         var theta = atan2(sy, sx)
         if (theta < 0) theta += 2.0 * PI
         return (theta * pitch / (2.0 * PI)).toFloat()
+    }
+
+    private fun invalidateMatch3(grid: Array<IntArray>) {
+        val rows = grid.size
+        val cols = grid[0].size
+        val kill = Array(rows) { BooleanArray(cols) }
+        for (r in 0 until rows) {
+            var c = 0
+            while (c < cols) {
+                val v = grid[r][c]
+                var e = c
+                while (v >= 0 && e + 1 < cols && grid[r][e + 1] == v) e++
+                if (v >= 0 && e - c + 1 >= 3) for (k in c..e) kill[r][k] = true
+                c = e + 1
+            }
+        }
+        for (c in 0 until cols) {
+            var r = 0
+            while (r < rows) {
+                val v = grid[r][c]
+                var e = r
+                while (v >= 0 && e + 1 < rows && grid[e + 1][c] == v) e++
+                if (v >= 0 && e - r + 1 >= 3) for (k in r..e) kill[k][c] = true
+                r = e + 1
+            }
+        }
+        for (r in 0 until rows) for (c in 0 until cols) if (kill[r][c]) grid[r][c] = -1
     }
 
     private fun hasExistingMatch3(grid: Array<IntArray>): Boolean {

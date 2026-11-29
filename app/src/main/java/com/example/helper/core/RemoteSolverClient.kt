@@ -43,7 +43,7 @@ object RemoteSolverClient {
         val conn = (URL("$base/clear_gems").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 3000
-            readTimeout = 3000
+            readTimeout = 4000
         }
         return try {
             conn.responseCode in 200..299
@@ -72,7 +72,7 @@ object RemoteSolverClient {
         roiBmp.recycle()
 
         val jpegBytes = ByteArrayOutputStream().use { bos ->
-            workBmp.compress(Bitmap.CompressFormat.JPEG, 82, bos)
+            workBmp.compress(Bitmap.CompressFormat.JPEG, 90, bos)
             workBmp.recycle()
             bos.toByteArray()
         }
@@ -81,8 +81,8 @@ object RemoteSolverClient {
         val conn = (URL("$base/analyze").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
-            connectTimeout = 2000
-            readTimeout = 3000
+            connectTimeout = 3000
+            readTimeout = 4000
             setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
         }
         return try {

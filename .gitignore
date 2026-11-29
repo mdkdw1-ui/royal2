@@ -3,3 +3,5 @@ server/__pycache__/
 server/templates_db/
 *.pyc
 venv/
+.royal2_key
+*.bak
