@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import os
@@ -12,7 +13,9 @@ from fastapi.responses import HTMLResponse, Response
 
 cv2.setNumThreads(1)
 
-app = FastAPI(title="Royal2 Zero-Mistake Vision Server")
+VERSION = "2.0"
+
+app = FastAPI(title="Royal2 Zero-Mistake Vision Server v2")
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "templates_db")
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -27,6 +30,15 @@ COLOR_BGR = {
     5: (220, 70, 200),
 }
 
+# Cell codes (v2, shared with Kotlin):
+# -1 = HOLE (playable-board background / unplayable empty cell)
+# -2 = BLOCKED (box / stone / vase / nest and other obstacles, no colour, not movable)
+#  0 = SPECIAL (rocket / bomb / TNT / light ball / propeller, no colour, not movable for 5-match)
+#  1..5 = normal gem (red 1, yellow 2, green 3, blue 4, purple 5)
+# movable is a separate flag. A locked normal gem (chain / ice) keeps its
+# colour and has movable=False: it cannot be a swap pair, but it can be a
+# middle cell of a line.
+
 
 class ZeroMistakeServerEngine:
     def __init__(self):
@@ -35,6 +47,7 @@ class ZeroMistakeServerEngine:
         self.pitch_ratio: float = 0.105
         self.prev_gray: Optional[np.ndarray] = None
         self.prev_moves: List[dict] = []
+        self.prev_grid_hash: Optional[str] = None
         self.latest_debug_jpg: Optional[bytes] = None
         self.latest_stats: dict = {"status": "waiting"}
         self.load_templates()
@@ -77,6 +90,7 @@ class ZeroMistakeServerEngine:
                 json.dump({"pitch_ratio": self.pitch_ratio}, f)
             self.templates[color] = self._prepare_template(img64)
             self.prev_moves = []
+            self.prev_grid_hash = None
 
     def clear_templates(self):
         with self.lock:
@@ -86,6 +100,7 @@ class ZeroMistakeServerEngine:
                     os.remove(p)
             self.templates.clear()
             self.prev_moves = []
+            self.prev_grid_hash = None
 
     @staticmethod
     def _pearson_zero_norm(patch: np.ndarray, tpl_norm: np.ndarray, n: int) -> float:
@@ -141,36 +156,35 @@ class ZeroMistakeServerEngine:
         return theta * pitch / (2.0 * math.pi)
 
     @staticmethod
-    def _invalidate_match3(grid):
-        rows = len(grid)
-        cols = len(grid[0])
-        kill = [[False] * cols for _ in range(rows)]
-        for r in range(rows):
-            c = 0
-            while c < cols:
-                v = grid[r][c]
-                e = c
-                while v >= 0 and e + 1 < cols and grid[r][e + 1] == v:
-                    e += 1
-                if v >= 0 and e - c + 1 >= 3:
-                    for k in range(c, e + 1):
-                        kill[r][k] = True
-                c = e + 1
-        for c in range(cols):
-            r = 0
-            while r < rows:
-                v = grid[r][c]
-                e = r
-                while v >= 0 and e + 1 < rows and grid[e + 1][c] == v:
-                    e += 1
-                if v >= 0 and e - r + 1 >= 3:
-                    for k in range(r, e + 1):
-                        kill[k][c] = True
-                r = e + 1
-        for r in range(rows):
-            for c in range(cols):
-                if kill[r][c]:
-                    grid[r][c] = -1
+    def _robust_median(values: List[float], fallback: float) -> float:
+        if not values:
+            return float(fallback)
+        med = float(np.median(np.array(values, dtype=np.float64)))
+        if len(values) < 3:
+            return med
+        lo = 0.7 * med
+        hi = 1.3 * med
+        filtered = [v for v in values if lo <= v <= hi]
+        if len(filtered) >= 3:
+            return float(np.median(np.array(filtered, dtype=np.float64)))
+        return med
+
+    def _refine_phase(self, vals: List[float], pitch: float) -> float:
+        if not vals or pitch <= 1e-3:
+            return 0.0
+        phase = self._circular_phase(vals, pitch)
+        for _ in range(2):
+            inliers: List[float] = []
+            for v in vals:
+                k = round((v - phase) / pitch)
+                err = abs(v - (phase + k * pitch))
+                if err <= pitch * 0.22:
+                    inliers.append(v)
+            if len(inliers) >= 3:
+                phase = self._circular_phase(inliers, pitch)
+            else:
+                break
+        return phase
 
     @staticmethod
     def _has_existing_match3(grid: np.ndarray) -> bool:
@@ -221,24 +235,189 @@ class ZeroMistakeServerEngine:
             return vline
         return []
 
+    @staticmethod
+    def _hsv_color(h: float, s: float, v: float) -> Optional[int]:
+        if s < 70 or v < 50:
+            return None
+        if h < 10 or h >= 170:
+            return 1
+        if 15 <= h < 35:
+            return 2
+        if 35 <= h < 85:
+            return 3
+        if 85 <= h < 135:
+            return 4
+        if 135 <= h < 170:
+            return 5
+        return None
+
+    @staticmethod
+    def _circular_hue_std(h_patch: np.ndarray) -> float:
+        if h_patch.size == 0:
+            return 0.0
+        h = h_patch.astype(np.float64).ravel()
+        angles = 2.0 * np.pi * h / 180.0
+        mean_cos = float(np.mean(np.cos(angles)))
+        mean_sin = float(np.mean(np.sin(angles)))
+        r_len = math.sqrt(mean_cos * mean_cos + mean_sin * mean_sin)
+        if r_len >= 0.999:
+            return 0.0
+        if r_len <= 1e-6:
+            return 90.0
+        std_rad = math.sqrt(-2.0 * math.log(max(r_len, 1e-6)))
+        return float(std_rad * 180.0 / (2.0 * math.pi))
+
+    @staticmethod
+    def _cell_hsv_stats(work_hsv: np.ndarray, cx: float, cy: float, pitch_x: float, pitch_y: float) -> Optional[dict]:
+        work_h, work_w = work_hsv.shape[:2]
+        if pitch_x <= 1 or pitch_y <= 1:
+            return None
+        x0 = int(round(cx - pitch_x / 2.0))
+        y0 = int(round(cy - pitch_y / 2.0))
+        x1 = int(round(cx + pitch_x / 2.0))
+        y1 = int(round(cy + pitch_y / 2.0))
+        x0c = max(0, x0)
+        y0c = max(0, y0)
+        x1c = min(work_w, x1)
+        y1c = min(work_h, y1)
+        if x1c - x0c < 4 or y1c - y0c < 4:
+            return None
+        cell = work_hsv[y0c:y1c, x0c:x1c]
+        if cell.size == 0:
+            return None
+        ch, cw = cell.shape[:2]
+
+        def _mean_patch(frac: float):
+            w = max(2, int(round(cw * frac)))
+            h = max(2, int(round(ch * frac)))
+            sx = max(0, (cw - w) // 2)
+            sy = max(0, (ch - h) // 2)
+            patch = cell[sy:sy + h, sx:sx + w]
+            if patch.size == 0:
+                return (0.0, 0.0, 0.0), patch
+            mean_h = float(np.mean(patch[:, :, 0].astype(np.float64)))
+            mean_s = float(np.mean(patch[:, :, 1].astype(np.float64)))
+            mean_v = float(np.mean(patch[:, :, 2].astype(np.float64)))
+            return (mean_h, mean_s, mean_v), patch
+
+        (c40_h, c40_s, c40_v), _patch40 = _mean_patch(0.40)
+        (c30_h, c30_s, c30_v), patch30 = _mean_patch(0.30)
+        hue_std = 0.0
+        low_s_frac = 0.0
+        high_s_frac = 0.0
+        dark_frac = 0.0
+        bright_frac = 0.0
+        brown_gray_ratio = 0.0
+        if patch30.size > 0:
+            hue_std = ZeroMistakeServerEngine._circular_hue_std(patch30[:, :, 0])
+            s30 = patch30[:, :, 1].astype(np.float64)
+            v30 = patch30[:, :, 2].astype(np.float64)
+            h30 = patch30[:, :, 0].astype(np.float64)
+            total30 = float(s30.size)
+            low_s_frac = float(np.mean(s30 < 50)) if total30 else 0.0
+            high_s_frac = float(np.mean(s30 > 100)) if total30 else 0.0
+            dark_frac = float(np.mean(v30 < 50)) if total30 else 0.0
+            bright_frac = float(np.mean(v30 > 200)) if total30 else 0.0
+            brown30 = (h30 >= 10) & (h30 <= 25) & (s30 >= 80) & (s30 <= 200) & (v30 >= 50) & (v30 <= 150)
+            gray30 = (s30 < 50) & (v30 >= 50) & (v30 <= 200)
+            brown_gray_ratio = float(np.mean(brown30 | gray30)) if total30 else 0.0
+
+        bw_x = max(1, int(round(cw * 0.15)))
+        bw_y = max(1, int(round(ch * 0.15)))
+        ring_mask = np.ones((ch, cw), dtype=bool)
+        ring_mask[bw_y:ch - bw_y, bw_x:cw - bw_x] = False
+        ring_h = cell[:, :, 0].astype(np.float64)[ring_mask]
+        ring_s = cell[:, :, 1].astype(np.float64)[ring_mask]
+        ring_v = cell[:, :, 2].astype(np.float64)[ring_mask]
+        ring_total = float(ring_s.size) if ring_s.size else 1.0
+        white_ring = (ring_s < 50) & (ring_v > 150)
+        brown_ring = (ring_h >= 10) & (ring_h <= 25) & (ring_s >= 80) & (ring_s <= 200) & (ring_v >= 50) & (ring_v <= 150)
+        ring_white_ratio = float(np.mean(white_ring)) if ring_s.size else 0.0
+        ring_brown_ratio = float(np.mean(brown_ring)) if ring_s.size else 0.0
+        ring_ratio = float(np.mean(white_ring | brown_ring)) if ring_s.size else 0.0
+        _ = ring_total
+        return {
+            "c40_h": c40_h, "c40_s": c40_s, "c40_v": c40_v,
+            "c30_h": c30_h, "c30_s": c30_s, "c30_v": c30_v,
+            "hue_std": hue_std,
+            "low_s_frac": low_s_frac, "high_s_frac": high_s_frac,
+            "dark_frac": dark_frac, "bright_frac": bright_frac,
+            "brown_gray_ratio": brown_gray_ratio,
+            "ring_white_ratio": ring_white_ratio,
+            "ring_brown_ratio": ring_brown_ratio,
+            "ring_ratio": ring_ratio,
+        }
+
+    def _classify_cell(self, work_hsv: np.ndarray, cx: float, cy: float, pitch_x: float, pitch_y: float, current_color: int) -> Tuple[int, bool, Optional[int]]:
+        stats = self._cell_hsv_stats(work_hsv, cx, cy, pitch_x, pitch_y)
+        if stats is None:
+            return (-1, False, None)
+        hsv_color = self._hsv_color(stats["c40_h"], stats["c40_s"], stats["c40_v"])
+        movable_ring = stats["ring_ratio"] <= 0.35
+        c30_s = stats["c30_s"]
+        c30_v = stats["c30_v"]
+        if c30_v < 55 and c30_s < 50:
+            return (-1, False, None)
+        if stats["hue_std"] > 30 or (stats["low_s_frac"] > 0.3 and stats["high_s_frac"] > 0.3) or (stats["dark_frac"] > 0.2 and stats["bright_frac"] > 0.2):
+            return (0, False, None)
+        if c30_s < 70 and stats["brown_gray_ratio"] > 0.35:
+            return (-2, False, None)
+        if hsv_color is not None and stats["c40_s"] > 100:
+            return (hsv_color, movable_ring, hsv_color)
+        if hsv_color is not None and stats["c40_s"] >= 70:
+            return (hsv_color, movable_ring, hsv_color)
+        if 1 <= int(current_color) <= 5:
+            return (int(current_color), movable_ring, hsv_color)
+        return (-1, False, None)
+
+    @staticmethod
+    def _grid_hash(rows: int, cols: int, color_grid: np.ndarray, movable_grid: np.ndarray) -> str:
+        h = hashlib.sha256()
+        h.update(str(rows).encode("utf-8"))
+        h.update(b"|")
+        h.update(str(cols).encode("utf-8"))
+        h.update(b"|")
+        h.update(np.ascontiguousarray(color_grid, dtype=np.int32).tobytes())
+        h.update(b"|")
+        h.update(np.ascontiguousarray(movable_grid, dtype=bool).tobytes())
+        return h.hexdigest()
+
+    def _empty_result(self, reason: str, moving: bool = False, mad: float = 0.0) -> dict:
+        result: dict = {
+            "moving": bool(moving),
+            "rows": 0, "cols": 0,
+            "cellW": 0, "cellH": 0,
+            "gems": [], "moves": [],
+            "grid": [], "stable": False, "reason": reason,
+            "existing_match3": False,
+        }
+        if mad:
+            result["mad"] = round(float(mad), 2)
+        return result
+
     def analyze(self, img_bytes: bytes, screen_w: int, screen_h: int, roi_top: int) -> dict:
         t0 = time.time()
         arr = np.frombuffer(img_bytes, np.uint8)
         work_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if work_bgr is None:
-            return {"moving": False, "moves": [], "gems": [], "error": "decode_failed"}
+            result = self._empty_result("decode_failed")
+            result["error"] = "decode_failed"
+            return result
 
         work_h, work_w = work_bgr.shape[:2]
         scale = work_w / float(max(screen_w, 1))
         work_gray = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2GRAY)
+        work_hsv = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2HSV)
 
         with self.lock:
             templates = dict(self.templates)
             pitch_ratio = self.pitch_ratio
 
         if len(templates) < 4:
-            self._render_debug(work_bgr, [], [], None, "Need >= 4 gems")
-            return {"moving": False, "moves": [], "gems": [], "need_gems": True}
+            self._render_debug(work_bgr, [], [], None, "Need >= 4 gems | 0x0 gems=0 moves=0 stable=False reason=need_gems")
+            result = self._empty_result("need_gems")
+            result["need_gems"] = True
+            return result
 
         with self.lock:
             prev = self.prev_gray
@@ -251,8 +430,10 @@ class ZeroMistakeServerEngine:
         if mad > 3.5:
             with self.lock:
                 self.prev_moves = []
-            self._render_debug(work_bgr, [], [], None, f"MOVING mad={mad:.1f}")
-            return {"moving": True, "mad": round(mad, 2), "moves": [], "gems": []}
+                self.prev_grid_hash = None
+            self._render_debug(work_bgr, [], [], None, f"MOVING mad={mad:.1f} | 0x0 gems=0 moves=0 stable=False reason=moving")
+            result = self._empty_result("moving", moving=True, mad=mad)
+            return result
 
         half_w = max(120, work_w // 2)
         half_h = max(120, work_h // 2)
@@ -282,10 +463,8 @@ class ZeroMistakeServerEngine:
                 best_coarse_hits = hits
 
         if best_coarse_hits < 6:
-            with self.lock:
-                pass  # keep prev_moves on transient failure
-            self._render_debug(work_bgr, [], [], None, f"NO BOARD hits={best_coarse_hits}")
-            return {"moving": False, "moves": [], "gems": [], "rows": 0, "cols": 0}
+            self._render_debug(work_bgr, [], [], None, f"NO BOARD hits={best_coarse_hits} | 0x0 gems=0 moves=0 stable=False reason=no_board")
+            return self._empty_result("no_board")
 
         cell_w = int(round(base_pitch_work * best_scale))
         in_sz = max(16, int(round(cell_w * (40.0 / 64.0))))
@@ -312,7 +491,7 @@ class ZeroMistakeServerEngine:
         min_d_work = max(10, int(round(cell_w * 0.58)))
         for c, st in scaled_tpls.items():
             res = cv2.matchTemplate(work_gray, st["ig"], cv2.TM_CCOEFF_NORMED)
-            for px, py, g_score in self._nms_peaks(res, 0.72, min_d_work):
+            for px, py, g_score in self._nms_peaks(res, 0.70, min_d_work):
                 raw_cands.append((px, py, c, g_score))
 
         raw_cands.sort(key=lambda x: -x[3])
@@ -337,6 +516,8 @@ class ZeroMistakeServerEngine:
                 continue
             patch_bgr = work_bgr[py:py + in_sz, px:px + in_sz]
             patch_edge = work_edge[py:py + in_sz, px:px + in_sz]
+            cx = px + in_sz / 2.0
+            cy = py + in_sz / 2.0
 
             color_scores = {}
             color_diffs = {}
@@ -353,14 +534,47 @@ class ZeroMistakeServerEngine:
             best_c, best_rgb_corr = sorted_cols[0]
             second_rgb_corr = sorted_cols[1][1] if len(sorted_cols) > 1 else 0.0
             best_rgb_diff = color_diffs[best_c]
+            template_margin = best_rgb_corr - second_rgb_corr
 
-            cx = px + in_sz / 2.0
-            cy = py + in_sz / 2.0
+            c40_x0 = int(round(cx - in_sz * 0.20))
+            c40_y0 = int(round(cy - in_sz * 0.20))
+            c40_x1 = int(round(cx + in_sz * 0.20))
+            c40_y1 = int(round(cy + in_sz * 0.20))
+            c40_x0c = max(0, c40_x0)
+            c40_y0c = max(0, c40_y0)
+            c40_x1c = min(work_w, c40_x1)
+            c40_y1c = min(work_h, c40_y1)
+            hsv_color: Optional[int] = None
+            hsv_s = 0.0
+            hsv_v = 0.0
+            if c40_x1c > c40_x0c and c40_y1c > c40_y0c:
+                hsv_patch = work_hsv[c40_y0c:c40_y1c, c40_x0c:c40_x1c]
+                hsv_h = float(np.mean(hsv_patch[:, :, 0].astype(np.float64)))
+                hsv_s = float(np.mean(hsv_patch[:, :, 1].astype(np.float64)))
+                hsv_v = float(np.mean(hsv_patch[:, :, 2].astype(np.float64)))
+                hsv_color = self._hsv_color(hsv_h, hsv_s, hsv_v)
 
-            if best_rgb_corr < 0.72 or best_rgb_diff > 40.0:
+            if hsv_color is not None and hsv_s > 120 and template_margin < 0.15 and hsv_color != best_c:
+                best_c = hsv_color
+                best_rgb_corr = color_scores.get(hsv_color, best_rgb_corr)
+                best_rgb_diff = color_diffs.get(hsv_color, best_rgb_diff)
+                sorted_cols2 = sorted(color_scores.items(), key=lambda kv: -kv[1])
+                second_rgb_corr = sorted_cols2[1][1] if len(sorted_cols2) > 1 and sorted_cols2[1][0] != best_c else (sorted_cols2[0][1] if sorted_cols2 and sorted_cols2[0][0] != best_c else 0.0)
+                template_margin = best_rgb_corr - second_rgb_corr
+
+            if best_rgb_corr < 0.70 and hsv_color != best_c:
                 rejected_debug.append((cx, cy, f"rgb({best_rgb_corr:.2f},{best_rgb_diff:.0f})"))
                 continue
-            if (best_rgb_corr - second_rgb_corr) < 0.05:
+            if best_rgb_corr < 0.60:
+                rejected_debug.append((cx, cy, f"rgb({best_rgb_corr:.2f},{best_rgb_diff:.0f})"))
+                continue
+            if best_rgb_diff > 40.0 and hsv_color != best_c:
+                rejected_debug.append((cx, cy, f"rgb({best_rgb_corr:.2f},{best_rgb_diff:.0f})"))
+                continue
+            if template_margin < 0.05 and hsv_color is None:
+                rejected_debug.append((cx, cy, "margin"))
+                continue
+            if template_margin < 0.05 and hsv_color is not None and hsv_color != best_c:
                 rejected_debug.append((cx, cy, "margin"))
                 continue
 
@@ -386,10 +600,8 @@ class ZeroMistakeServerEngine:
             verified_gems.append({"cx": cx, "cy": cy, "color": best_c, "movable": movable, "score": best_rgb_corr})
 
         if len(verified_gems) < 8:
-            with self.lock:
-                pass  # keep prev_moves on transient failure
-            self._render_debug(work_bgr, verified_gems, rejected_debug, None, f"gems<8 ({len(verified_gems)})")
-            return {"moving": False, "moves": [], "gems": [], "rows": 0, "cols": 0}
+            self._render_debug(work_bgr, verified_gems, rejected_debug, None, f"gems<8 ({len(verified_gems)}) | 0x0 gems={len(verified_gems)} moves=0 stable=False reason=no_gems")
+            return self._empty_result("no_gems")
 
         dxs, dys = [], []
         for i in range(len(verified_gems)):
@@ -403,11 +615,11 @@ class ZeroMistakeServerEngine:
                 if dx < cell_w * 0.25 and 0.75 * cell_w <= dy <= 1.25 * cell_w:
                     dys.append(dy)
 
-        pitch_x = float(np.median(dxs)) if len(dxs) >= 3 else float(cell_w)
-        pitch_y = float(np.median(dys)) if len(dys) >= 3 else float(cell_w)
+        pitch_x = self._robust_median(dxs, float(cell_w))
+        pitch_y = self._robust_median(dys, float(cell_w))
 
-        phase_x = self._circular_phase([g["cx"] for g in verified_gems], pitch_x)
-        phase_y = self._circular_phase([g["cy"] for g in verified_gems], pitch_y)
+        phase_x = self._refine_phase([g["cx"] for g in verified_gems], pitch_x)
+        phase_y = self._refine_phase([g["cy"] for g in verified_gems], pitch_y)
 
         snapped = []
         for g in verified_gems:
@@ -415,23 +627,21 @@ class ZeroMistakeServerEngine:
             r_idx = int(round((g["cy"] - phase_y) / pitch_y))
             ex = abs(g["cx"] - (phase_x + c_idx * pitch_x))
             ey = abs(g["cy"] - (phase_y + r_idx * pitch_y))
-            if ex <= pitch_x * 0.18 and ey <= pitch_y * 0.18:
+            if ex <= pitch_x * 0.22 and ey <= pitch_y * 0.22:
                 g["r_raw"] = r_idx
                 g["c_raw"] = c_idx
                 snapped.append(g)
 
         if len(snapped) < 8:
-            with self.lock:
-                pass  # keep prev_moves on transient failure
-            self._render_debug(work_bgr, verified_gems, rejected_debug, None, "snap<8")
-            return {"moving": False, "moves": [], "gems": [], "rows": 0, "cols": 0}
+            self._render_debug(work_bgr, verified_gems, rejected_debug, None, "snap<8 | 0x0 gems=0 moves=0 stable=False reason=no_gems")
+            return self._empty_result("no_gems")
 
         min_r = min(g["r_raw"] for g in snapped)
         max_r = max(g["r_raw"] for g in snapped)
         min_c = min(g["c_raw"] for g in snapped)
         max_c = max(g["c_raw"] for g in snapped)
-        rows = max(1, min(15, max_r - min_r + 1))
-        cols = max(1, min(15, max_c - min_c + 1))
+        rows = int(max(3, min(12, max_r - min_r + 1)))
+        cols = int(max(3, min(12, max_c - min_c + 1)))
 
         color_grid = np.full((rows, cols), -1, dtype=np.int32)
         movable_grid = np.zeros((rows, cols), dtype=bool)
@@ -445,97 +655,134 @@ class ZeroMistakeServerEngine:
                 movable_grid[r, c] = g["movable"]
                 best_cell_score[r, c] = g["score"]
 
+        origin_x = phase_x + min_c * pitch_x
+        origin_y = phase_y + min_r * pitch_y
+
+        for r in range(rows):
+            for c in range(cols):
+                cx = origin_x + c * pitch_x
+                cy = origin_y + r * pitch_y
+                current = int(color_grid[r, c])
+                initial_movable = bool(movable_grid[r, c])
+                if current == -1:
+                    code, mov, _hsv = self._classify_cell(work_hsv, cx, cy, pitch_x, pitch_y, -1)
+                    color_grid[r, c] = int(code)
+                    movable_grid[r, c] = bool(mov and code in (1, 2, 3, 4, 5))
+                else:
+                    code, mov, _hsv = self._classify_cell(work_hsv, cx, cy, pitch_x, pitch_y, current)
+                    if code in (0, -2):
+                        color_grid[r, c] = int(code)
+                        movable_grid[r, c] = False
+                    elif code in (1, 2, 3, 4, 5):
+                        color_grid[r, c] = int(code)
+                        movable_grid[r, c] = bool(mov and initial_movable)
+                    elif code == -1:
+                        color_grid[r, c] = int(current)
+                        movable_grid[r, c] = bool(mov and initial_movable)
+                    else:
+                        movable_grid[r, c] = bool(mov and initial_movable)
+
+        existing_match3 = self._has_existing_match3(color_grid)
+
+        grid_hash = self._grid_hash(rows, cols, color_grid, movable_grid)
+        with self.lock:
+            stable = (self.prev_grid_hash is not None and self.prev_grid_hash == grid_hash)
+            self.prev_grid_hash = grid_hash
+
+        def cell_to_screen(rr: int, cc: int) -> Tuple[float, float]:
+            wx = origin_x + cc * pitch_x
+            wy = origin_y + rr * pitch_y
+            return (wx / scale, roi_top + wy / scale)
+
+        sim = color_grid.copy()
         raw_moves = []
-        if (self._invalidate_match3(color_grid) or True):
-            origin_x = phase_x + min_c * pitch_x
-            origin_y = phase_y + min_r * pitch_y
-
-            def cell_to_screen(rr: int, cc: int) -> Tuple[float, float]:
-                wx = origin_x + cc * pitch_x
-                wy = origin_y + rr * pitch_y
-                return (wx / scale, roi_top + wy / scale)
-
-            sim = color_grid.copy()
-            for r in range(rows):
-                for c in range(cols):
-                    c1 = int(sim[r, c])
-                    if c1 <= 0 or not movable_grid[r, c]:
+        for r in range(rows):
+            for c in range(cols):
+                c1 = int(sim[r, c])
+                if c1 <= 0 or not movable_grid[r, c]:
+                    continue
+                for dr, dc in ((0, 1), (1, 0)):
+                    nr, nc = r + dr, c + dc
+                    if nr >= rows or nc >= cols:
                         continue
-                    for dr, dc in ((0, 1), (1, 0)):
-                        nr, nc = r + dr, c + dc
-                        if nr >= rows or nc >= cols:
-                            continue
-                        c2 = int(sim[nr, nc])
-                        if c2 <= 0 or not movable_grid[nr, nc] or c1 == c2:
-                            continue
-                        sim[r, c], sim[nr, nc] = c2, c1
-
-                        line1 = self._five_line(sim, r, c)
-                        if line1:
-                            tx, ty = cell_to_screen(r, c)
-                            sx, sy = cell_to_screen(nr, nc)
-                            raw_moves.append({
-                                "targetRow": r, "targetCol": c,
-                                "sourceRow": nr, "sourceCol": nc,
-                                "targetX": tx, "targetY": ty,
-                                "sourceX": sx, "sourceY": sy,
-                                "color": c2,
-                                "lineCoords": [cell_to_screen(lr, lc) for lr, lc in line1],
-                                "lineCells": line1,
-                            })
-                        line2 = self._five_line(sim, nr, nc)
-                        if line2:
-                            tx, ty = cell_to_screen(nr, nc)
-                            sx, sy = cell_to_screen(r, c)
-                            raw_moves.append({
-                                "targetRow": nr, "targetCol": nc,
-                                "sourceRow": r, "sourceCol": c,
-                                "targetX": tx, "targetY": ty,
-                                "sourceX": sx, "sourceY": sy,
-                                "color": c1,
-                                "lineCoords": [cell_to_screen(lr, lc) for lr, lc in line2],
-                                "lineCells": line2,
-                            })
-                        sim[r, c], sim[nr, nc] = c1, c2
+                    c2 = int(sim[nr, nc])
+                    if c2 <= 0 or not movable_grid[nr, nc] or c1 == c2:
+                        continue
+                    sim[r, c], sim[nr, nc] = c2, c1
+                    line1 = self._five_line(sim, r, c)
+                    line2 = self._five_line(sim, nr, nc)
+                    best_line = None
+                    best_target = None
+                    best_source = None
+                    best_color = None
+                    if line1:
+                        best_line = line1
+                        best_target = (r, c)
+                        best_source = (nr, nc)
+                        best_color = c2
+                    if line2:
+                        if best_line is None or len(line2) > len(best_line):
+                            best_line = line2
+                            best_target = (nr, nc)
+                            best_source = (r, c)
+                            best_color = c1
+                    if best_line is not None and best_target is not None and best_source is not None:
+                        tr, tc = best_target
+                        sr, sc = best_source
+                        tx, ty = cell_to_screen(tr, tc)
+                        sx, sy = cell_to_screen(sr, sc)
+                        raw_moves.append({
+                            "targetRow": tr, "targetCol": tc,
+                            "sourceRow": sr, "sourceCol": sc,
+                            "targetX": tx, "targetY": ty,
+                            "sourceX": sx, "sourceY": sy,
+                            "color": best_color,
+                            "lineCoords": [cell_to_screen(lr, lc) for lr, lc in best_line],
+                            "lineCells": [(int(lr), int(lc)) for lr, lc in best_line],
+                            "lineLength": len(best_line),
+                        })
+                    sim[r, c], sim[nr, nc] = c1, c2
 
         uniq_moves = []
         seen_keys = set()
         for m in raw_moves:
-            k = (m["targetRow"], m["targetCol"], m["sourceRow"], m["sourceCol"])
+            a = (m["targetRow"], m["targetCol"])
+            b = (m["sourceRow"], m["sourceCol"])
+            k = (a, b) if a <= b else (b, a)
             if k not in seen_keys:
                 seen_keys.add(k)
                 uniq_moves.append(m)
 
-        tol = (pitch_x / scale) * 0.35
-        confirmed = []
+        uniq_moves.sort(key=lambda m: (-int(m["lineLength"]), m["targetRow"], m["targetCol"], m["sourceRow"], m["sourceCol"]))
+
         with self.lock:
-            for m in uniq_moves:
-                matched_prev = any(
-                    pm["color"] == m["color"]
-                    and math.hypot(pm["targetX"] - m["targetX"], pm["targetY"] - m["targetY"]) < tol
-                    and math.hypot(pm["sourceX"] - m["sourceX"], pm["sourceY"] - m["sourceY"]) < tol
-                    for pm in self.prev_moves
-                )
-                if matched_prev:
-                    confirmed.append(m)
             self.prev_moves = uniq_moves
 
         elapsed_ms = (time.time() - t0) * 1000.0
-        gems_out = [
-            {"x": g["cx"] / scale, "y": roi_top + g["cy"] / scale, "color": g["color"], "movable": g["movable"]}
-            for g in snapped
-        ]
+        gems_out = []
+        render_gems = []
+        for r in range(rows):
+            for c in range(cols):
+                code = int(color_grid[r, c])
+                if code <= 0:
+                    continue
+                cx = origin_x + c * pitch_x
+                cy = origin_y + r * pitch_y
+                gems_out.append({"x": cx / scale, "y": roi_top + cy / scale, "color": code, "movable": bool(movable_grid[r, c])})
+                render_gems.append({"cx": cx, "cy": cy, "color": code, "movable": bool(movable_grid[r, c])})
+
+        reason = "ok" if uniq_moves else "no_five"
         grid_info = {
             "rows": rows, "cols": cols,
-            "ox": phase_x + min_c * pitch_x,
-            "oy": phase_y + min_r * pitch_y,
+            "ox": origin_x, "oy": origin_y,
             "px": pitch_x, "py": pitch_y,
             "scale": scale, "roi_top": roi_top,
+            "grid": color_grid.tolist(),
+            "movable": movable_grid.tolist(),
         }
+        title = f"{rows}x{cols} gems={len(gems_out)} moves={len(uniq_moves)} stable={stable} reason={reason} {elapsed_ms:.0f}ms"
         self._render_debug(
-            work_bgr, snapped, rejected_debug, grid_info,
-            f"{rows}x{cols} gems={len(snapped)} moves={len(confirmed)} {elapsed_ms:.0f}ms",
-            confirmed
+            work_bgr, render_gems, rejected_debug, grid_info, title, uniq_moves
         )
         return {
             "moving": False,
@@ -549,9 +796,17 @@ class ZeroMistakeServerEngine:
                     "sourceX": m["sourceX"], "sourceY": m["sourceY"],
                     "color": m["color"],
                     "lineCoords": m["lineCoords"],
+                    "lineCells": m["lineCells"],
+                    "lineLength": m["lineLength"],
+                    "targetRow": m["targetRow"], "targetCol": m["targetCol"],
+                    "sourceRow": m["sourceRow"], "sourceCol": m["sourceCol"],
                 }
-                for m in confirmed
+                for m in uniq_moves
             ],
+            "grid": color_grid.tolist(),
+            "stable": bool(stable),
+            "reason": reason,
+            "existing_match3": bool(existing_match3),
             "ms": round(elapsed_ms, 1),
         }
 
@@ -570,6 +825,24 @@ class ZeroMistakeServerEngine:
                     x1 = int(round(ox + (c + 0.5) * px))
                     y1 = int(round(oy + (r + 0.5) * py))
                     cv2.rectangle(vis, (x0, y0), (x1, y1), (70, 70, 70), 1)
+            grid = grid_info.get("grid") if isinstance(grid_info, dict) else None
+            if grid is not None:
+                for r in range(grid_info["rows"]):
+                    for c in range(grid_info["cols"]):
+                        try:
+                            code = int(grid[r][c])
+                        except Exception:
+                            continue
+                        cx = int(round(ox + c * px))
+                        cy = int(round(oy + r * py))
+                        if code == -2:
+                            cv2.drawMarker(vis, (cx, cy), (150, 150, 150), cv2.MARKER_CROSS, 14, 2)
+                        elif code == 0:
+                            pts = np.array([[cx, cy - 10], [cx + 10, cy], [cx, cy + 10], [cx - 10, cy]], dtype=np.int32)
+                            cv2.polylines(vis, [pts], True, (0, 235, 255), 2)
+                            cv2.circle(vis, (cx, cy), 2, (0, 235, 255), -1)
+                        elif code == -1:
+                            pass
 
         for cx, cy, reason in rejected:
             cv2.putText(vis, reason, (int(cx) - 20, int(cy)), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (140, 140, 140), 1)
@@ -608,7 +881,7 @@ engine = ZeroMistakeServerEngine()
 
 @app.get("/health")
 def health():
-    return {"ok": True, "templates": sorted(list(engine.templates.keys())), "pitch_ratio": engine.pitch_ratio}
+    return {"ok": True, "version": VERSION, "templates": sorted(list(engine.templates.keys())), "pitch_ratio": engine.pitch_ratio}
 
 
 @app.post("/upload_gem")
@@ -651,11 +924,11 @@ def debug_image():
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
     return """<!doctype html>
-<html><head><meta charset="utf-8"><title>Royal2 Debug</title>
+<html><head><meta charset="utf-8"><title>Royal2 Debug v2</title>
 <style>body{background:#111;color:#eee;font-family:sans-serif;text-align:center;margin:16px}
 img{max-width:95vw;max-height:85vh;border:1px solid #444}</style></head>
 <body>
-<h3>OOXOO Zero-Mistake Live Debug</h3>
+<h3>OOXOO Zero-Mistake Live Debug v2</h3>
 <img id="dbg" src="/debug/image" />
 <script>setInterval(()=>{document.getElementById('dbg').src='/debug/image?t='+Date.now();},450);</script>
 </body></html>"""
