@@ -102,7 +102,8 @@ object ZeroMistakeEngine {
         val s: Float,
         val v: Float,
         val hueStd: Float,
-        val ringRatio: Float
+        val ringRatio: Float,
+        val boardBgRatio: Float = 0f
     )
 
     fun analyze(fullBitmap: Bitmap): EngineResult {
@@ -292,7 +293,7 @@ object ZeroMistakeEngine {
                 val oy0 = (cy - outSz / 2f).roundToInt()
                 val movable = if (ox0 >= 0 && oy0 >= 0 && ox0 + outSz <= WORK_W && oy0 + outSz <= workH) {
                     val (oCorr, ringDiff) = evalOuterRim(rgbBytes, WORK_W, ox0, oy0, outSz, margin, stBest)
-                    oCorr >= 0.58f && ringDiff <= 46f
+                    oCorr >= 0.20f && ringDiff <= 90f
                 } else false
 
                 verified.add(VerifiedGem(cx, cy, resolvedColor, movable, bestRgbCorr))
@@ -343,15 +344,15 @@ object ZeroMistakeEngine {
             val maxR = snapped.maxOf { it.rRaw }
             val minC = snapped.minOf { it.cRaw }
             val maxC = snapped.maxOf { it.cRaw }
-            val rows = (maxR - minR + 1).coerceIn(3, 12)
-            val cols = (maxC - minC + 1).coerceIn(3, 12)
+            var rows = (maxR - minR + 1).coerceIn(3, 12)
+            var cols = (maxC - minC + 1).coerceIn(3, 12)
 
-            val originX = phaseX + minC * pitchX
-            val originY = phaseY + minR * pitchY
+            var originX = phaseX + minC * pitchX
+            var originY = phaseY + minR * pitchY
 
-            val colorGrid = Array(rows) { IntArray(cols) { HOLE } }
-            val movableGrid = Array(rows) { BooleanArray(cols) }
-            val bestGridScore = Array(rows) { FloatArray(cols) { -1f } }
+            var colorGrid = Array(rows) { IntArray(cols) { HOLE } }
+            var movableGrid = Array(rows) { BooleanArray(cols) }
+            var bestGridScore = Array(rows) { FloatArray(cols) { -1f } }
 
             for (g in snapped) {
                 val r = g.rRaw - minR
@@ -369,8 +370,31 @@ object ZeroMistakeEngine {
                     val cy = originY + r * pitchY
                     val sample = classifyCell(rgbBytes, WORK_W, workH, cx, cy, pitchX, pitchY)
                     if (bestGridScore[r][c] < 0f) {
-                        colorGrid[r][c] = sample.code
-                        movableGrid[r][c] = sample.movable
+                        if (sample.code == SPECIAL) {
+                            // 스페셜(스풀/프로펠러 등)은 젬 템플릿과 닮지 않는 것이 정상이라
+                            // 템플릿 상관 검증을 거치지 않고 그대로 둔다.
+                            colorGrid[r][c] = SPECIAL
+                            movableGrid[r][c] = false
+                        } else {
+                            // 빈 셀 채우기: 템플릿과 닮지 않으면 젬이 아니다.
+                            // 빨간 우체통처럼 중심색만 젬과 같은 기믹을 빨강 젬으로 오판하지 않기 위함이다.
+                            val tplPx = (cx - inSz / 2f).roundToInt()
+                            val tplPy = (cy - inSz / 2f).roundToInt()
+                            var bestTplCorr = -1f
+                            if (tplPx >= 0 && tplPy >= 0 && tplPx + inSz <= WORK_W && tplPy + inSz <= workH) {
+                                for ((_, st) in scaledTpls) {
+                                    val (corr, _) = evalPatchRgb(rgbBytes, WORK_W, tplPx, tplPy, inSz, st)
+                                    if (corr > bestTplCorr) bestTplCorr = corr
+                                }
+                            }
+                            if (bestTplCorr < 0.50f) {
+                                colorGrid[r][c] = if (sample.code == HOLE) HOLE else BLOCKED
+                                movableGrid[r][c] = false
+                            } else {
+                                colorGrid[r][c] = sample.code
+                                movableGrid[r][c] = sample.movable
+                            }
+                        }
                     } else {
                         when (sample.code) {
                             HOLE -> {
@@ -390,6 +414,103 @@ object ZeroMistakeEngine {
                         }
                     }
                 }
+            }
+
+            // 그리드 확장: 템플릿으로 찾은 젬의 min/max만으로는 템플릿이 없는 열/행
+            // (분홍 조개 열 등)이 통째로 잘린다. 4방향으로 각 최대 3칸까지 이웃 행/열을
+            // classifyCell로 샘플링해 HOLE이 아니고 연파랑 보드 배경이 있는 셀이
+            // 하나라도 있으면 그리드에 포함한다. 보드 위 UI와 아래 갈색 바닥은
+            // 보드 배경이 없어 확장을 멈춘다.
+            var expandSteps: Int
+            expandSteps = 0
+            while (expandSteps < 3 && cols < 12) {
+                val cx = originX - pitchX
+                val samples = (0 until rows).map { rr ->
+                    classifyCell(rgbBytes, WORK_W, workH, cx, originY + rr * pitchY, pitchX, pitchY)
+                }
+                if (samples.count { (it.code in 1..5 || it.code == BLOCKED) && it.boardBgRatio > 0.02f } < 2) break
+                val newColor = Array(rows) { rr ->
+                    IntArray(cols + 1) { cc -> if (cc == 0) samples[rr].code else colorGrid[rr][cc - 1] }
+                }
+                val newMovable = Array(rows) { rr ->
+                    BooleanArray(cols + 1) { cc -> if (cc == 0) samples[rr].movable else movableGrid[rr][cc - 1] }
+                }
+                val newScore = Array(rows) { rr ->
+                    FloatArray(cols + 1) { cc -> if (cc == 0) -1f else bestGridScore[rr][cc - 1] }
+                }
+                colorGrid = newColor
+                movableGrid = newMovable
+                bestGridScore = newScore
+                originX -= pitchX
+                cols += 1
+                expandSteps++
+            }
+            expandSteps = 0
+            while (expandSteps < 3 && cols < 12) {
+                val cx = originX + cols * pitchX
+                val samples = (0 until rows).map { rr ->
+                    classifyCell(rgbBytes, WORK_W, workH, cx, originY + rr * pitchY, pitchX, pitchY)
+                }
+                if (samples.count { (it.code in 1..5 || it.code == BLOCKED) && it.boardBgRatio > 0.02f } < 2) break
+                val newColor = Array(rows) { rr ->
+                    IntArray(cols + 1) { cc -> if (cc == cols) samples[rr].code else colorGrid[rr][cc] }
+                }
+                val newMovable = Array(rows) { rr ->
+                    BooleanArray(cols + 1) { cc -> if (cc == cols) samples[rr].movable else movableGrid[rr][cc] }
+                }
+                val newScore = Array(rows) { rr ->
+                    FloatArray(cols + 1) { cc -> if (cc == cols) -1f else bestGridScore[rr][cc] }
+                }
+                colorGrid = newColor
+                movableGrid = newMovable
+                bestGridScore = newScore
+                cols += 1
+                expandSteps++
+            }
+            expandSteps = 0
+            while (expandSteps < 3 && rows < 12) {
+                val cy = originY - pitchY
+                val samples = (0 until cols).map { cc ->
+                    classifyCell(rgbBytes, WORK_W, workH, originX + cc * pitchX, cy, pitchX, pitchY)
+                }
+                if (samples.count { (it.code in 1..5 || it.code == BLOCKED) && it.boardBgRatio > 0.02f } < 2) break
+                val newColor = Array(rows + 1) { rr ->
+                    IntArray(cols) { cc -> if (rr == 0) samples[cc].code else colorGrid[rr - 1][cc] }
+                }
+                val newMovable = Array(rows + 1) { rr ->
+                    BooleanArray(cols) { cc -> if (rr == 0) samples[cc].movable else movableGrid[rr - 1][cc] }
+                }
+                val newScore = Array(rows + 1) { rr ->
+                    FloatArray(cols) { cc -> if (rr == 0) -1f else bestGridScore[rr - 1][cc] }
+                }
+                colorGrid = newColor
+                movableGrid = newMovable
+                bestGridScore = newScore
+                originY -= pitchY
+                rows += 1
+                expandSteps++
+            }
+            expandSteps = 0
+            while (expandSteps < 3 && rows < 12) {
+                val cy = originY + rows * pitchY
+                val samples = (0 until cols).map { cc ->
+                    classifyCell(rgbBytes, WORK_W, workH, originX + cc * pitchX, cy, pitchX, pitchY)
+                }
+                if (samples.count { (it.code in 1..5 || it.code == BLOCKED) && it.boardBgRatio > 0.02f } < 2) break
+                val newColor = Array(rows + 1) { rr ->
+                    IntArray(cols) { cc -> if (rr == rows) samples[cc].code else colorGrid[rr][cc] }
+                }
+                val newMovable = Array(rows + 1) { rr ->
+                    BooleanArray(cols) { cc -> if (rr == rows) samples[cc].movable else movableGrid[rr][cc] }
+                }
+                val newScore = Array(rows + 1) { rr ->
+                    FloatArray(cols) { cc -> if (rr == rows) -1f else bestGridScore[rr][cc] }
+                }
+                colorGrid = newColor
+                movableGrid = newMovable
+                bestGridScore = newScore
+                rows += 1
+                expandSteps++
             }
 
             val existingMatch3 = hasExistingMatch3(colorGrid)
@@ -433,21 +554,38 @@ object ZeroMistakeEngine {
             for (r in 0 until rows) {
                 for (c in 0 until cols) {
                     val c1 = sim[r][c]
-                    if (c1 !in 1..5 || !movableGrid[r][c]) continue
+                    val isGem1 = c1 in 1..5 && movableGrid[r][c]
+                    val isSpecial1 = c1 == SPECIAL
+                    if (!isGem1 && !isSpecial1) continue
                     for (d in dirs) {
                         val nr = r + d[0]
                         val nc = c + d[1]
                         if (nr >= rows || nc >= cols) continue
                         val c2 = sim[nr][nc]
-                        if (c2 !in 1..5 || !movableGrid[nr][nc] || c1 == c2) continue
+                        val isGem2 = c2 in 1..5 && movableGrid[nr][nc]
+                        val isSpecial2 = c2 == SPECIAL
+                        if (!isGem2 && !isSpecial2) continue
+                        // BLOCKED/HOLE과의 교환은 계속 금지한다. 스페셜끼리는 교환하지 않는다.
+                        if (isSpecial1 && isSpecial2) continue
+                        if (isGem1 && isGem2 && c1 == c2) continue
 
                         sim[r][c] = c2
                         sim[nr][nc] = c1
 
-                        val l1 = collectFiveLine(sim, r, c)
-                        if (l1.isNotEmpty()) addMove(r, c, nr, nc, l1, c2)
-                        val l2 = collectFiveLine(sim, nr, nc)
-                        if (l2.isNotEmpty()) addMove(nr, nc, r, c, l2, c1)
+                        if (isGem1 && isGem2) {
+                            val l1 = collectFiveLine(sim, r, c)
+                            if (l1.isNotEmpty()) addMove(r, c, nr, nc, l1, c2)
+                            val l2 = collectFiveLine(sim, nr, nc)
+                            if (l2.isNotEmpty()) addMove(nr, nc, r, c, l2, c1)
+                        } else if (isGem1 && isSpecial2) {
+                            // 일반 젬이 스페셜 자리로 이동한 위치에서만 라인을 평가한다.
+                            // 스페셜이 이동한 위치에서는 평가하지 않는다.
+                            val line = collectFiveLine(sim, nr, nc)
+                            if (line.isNotEmpty()) addMove(nr, nc, r, c, line, c1)
+                        } else if (isSpecial1 && isGem2) {
+                            val line = collectFiveLine(sim, r, c)
+                            if (line.isNotEmpty()) addMove(r, c, nr, nc, line, c2)
+                        }
 
                         sim[r][c] = c1
                         sim[nr][nc] = c2
@@ -877,28 +1015,50 @@ object ZeroMistakeEngine {
         val ringThreshY = (pitchY * 0.15f).coerceAtLeast(1f)
         var ringCount = 0
         var ringWhiteBrown = 0
+        var cellCount = 0
+        var pinkCount = 0
+        var boardBgCount = 0
+        var brownCount = 0
         for (y in cellY0 until cellY1) {
             for (x in cellX0 until cellX1) {
-                val isRing = (x - cellX0) < ringThreshX || (cellX1 - 1 - x) < ringThreshX || (y - cellY0) < ringThreshY || (cellY1 - 1 - y) < ringThreshY
-                if (!isRing) continue
                 val ii = (y * imgW + x) * 3
                 val r = rgbBytes[ii].toInt() and 0xFF
                 val g = rgbBytes[ii + 1].toInt() and 0xFF
                 val b = rgbBytes[ii + 2].toInt() and 0xFF
                 val hsv = rgbToHsv(r, g, b)
+                cellCount++
+                // 셀 전체 핑크 비율: 열린 조개는 중심 진주가 파랑이라 파랑 젬으로 오판된다.
+                if (hsv[0] in 140f..170f && hsv[1] in 40f..130f && hsv[2] > 150f) pinkCount++
+                // 연파랑 보드 배경
+                if (hsv[0] in 90f..120f && hsv[1] in 10f..70f && hsv[2] > 170f) boardBgCount++
+                // 보드 밖 갈색 바닥
+                if (hsv[0] in 5f..25f && hsv[1] in 50f..120f && hsv[2] in 120f..200f) brownCount++
+                val isRing = (x - cellX0) < ringThreshX || (cellX1 - 1 - x) < ringThreshX || (y - cellY0) < ringThreshY || (cellY1 - 1 - y) < ringThreshY
+                if (!isRing) continue
                 ringCount++
                 val isWhiteGray = hsv[1] < 50f && hsv[2] > 150f
                 val isBrown = hsv[0] in 10f..25f && hsv[1] in 80f..200f && hsv[2] in 50f..150f
                 if (isWhiteGray || isBrown) ringWhiteBrown++
             }
         }
+        val pinkRatio = if (cellCount > 0) pinkCount.toFloat() / cellCount.toFloat() else 0f
+        val boardBgRatio = if (cellCount > 0) boardBgCount.toFloat() / cellCount.toFloat() else 0f
+        val brownRatio = if (cellCount > 0) brownCount.toFloat() / cellCount.toFloat() else 0f
         val ringRatio = if (ringCount > 0) ringWhiteBrown.toFloat() / ringCount.toFloat() else 0f
         val movable = ringRatio <= 0.35f
+
+        // 분홍 조개: 중심색과 무관하게 BLOCKED. 보드 배경/갈색 바닥은 HOLE.
+        if (pinkRatio > 0.10f) {
+            return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio)
+        }
+        if (boardBgRatio > 0.55f || brownRatio > 0.5f) {
+            return CellSample(HOLE, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio)
+        }
 
         val code: Int
         when {
             stats.v < 55f && stats.s < 50f -> code = HOLE
-            stats.hueStd > 30f -> code = SPECIAL
+            stats.hueStd > 20f -> code = SPECIAL
             stats.s > 100f -> {
                 val hc = hueToColor(stats.h)
                 code = if (hc != 0) hc else SPECIAL
@@ -910,7 +1070,7 @@ object ZeroMistakeEngine {
             }
         }
         val finalMovable = code in 1..5 && movable
-        return CellSample(code, finalMovable, stats.h, stats.s, stats.v, stats.hueStd, ringRatio)
+        return CellSample(code, finalMovable, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio)
     }
 
     private fun computeGridHash(rows: Int, cols: Int, grid: Array<IntArray>, movableGrid: Array<BooleanArray>): String {
