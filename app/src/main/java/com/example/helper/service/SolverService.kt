@@ -78,6 +78,7 @@ class SolverService : Service() {
     private var isGemRegisterMode = false
     private var isRegisterBusy = false
     private var selectedGemColor = 1
+    // v2.2: 초기화는 백그라운드에서 수행 (네이티브 크래시 방지)
 
     private var useRemoteServer = false
     private var serverUrl = ""
