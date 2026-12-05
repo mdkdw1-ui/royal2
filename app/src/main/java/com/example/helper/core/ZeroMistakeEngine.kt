@@ -41,7 +41,10 @@ data class EngineResult(
     val cellW: Float,
     val cellH: Float,
     val gems: List<DetectedGem>,
-    val moves: List<FiveMatchMove>
+    val moves: List<FiveMatchMove>,
+    val grid: Array<IntArray> = emptyArray(),
+    val stable: Boolean = false,
+    val reason: String = "ok"
 )
 
 object ZeroMistakeEngine {
@@ -49,13 +52,17 @@ object ZeroMistakeEngine {
     private const val WORK_W = 480
     private val SCALE_CANDIDATES = floatArrayOf(0.76f, 0.84f, 0.92f, 1.00f, 1.10f, 1.20f, 1.30f)
 
+    private const val HOLE = -1
+    private const val BLOCKED = -2
+    private const val SPECIAL = 0
+
     private var prevWorkGray: Mat? = null
-    private var prevMoves: List<FiveMatchMove> = emptyList()
+    private var prevGridHash: String? = null
 
     fun resetTemporal() {
         prevWorkGray?.release()
         prevWorkGray = null
-        prevMoves = emptyList()
+        prevGridHash = null
     }
 
     private data class ScaledTemplate(
@@ -81,10 +88,27 @@ object ZeroMistakeEngine {
     private data class CandidatePeak(val px: Int, val py: Int, val color: Int, val score: Float)
     private data class VerifiedGem(val cx: Float, val cy: Float, val color: Int, val movable: Boolean, val score: Float, var rRaw: Int = 0, var cRaw: Int = 0)
 
+    private data class HsvStats(
+        val h: Float,
+        val s: Float,
+        val v: Float,
+        val hueStd: Float
+    )
+
+    private data class CellSample(
+        val code: Int,
+        val movable: Boolean,
+        val h: Float,
+        val s: Float,
+        val v: Float,
+        val hueStd: Float,
+        val ringRatio: Float
+    )
+
     fun analyze(fullBitmap: Bitmap): EngineResult {
         val templates = GemTemplateStore.snapshot()
         if (templates.size < 4) {
-            return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList())
+            return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList(), grid = emptyArray(), stable = false, reason = "need_gems")
         }
 
         val fullW = fullBitmap.width
@@ -126,8 +150,7 @@ object ZeroMistakeEngine {
             prevWorkGray = workGray.clone()
 
             if (mad > 3.5) {
-                prevMoves = emptyList()
-                return EngineResult(moving = true, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList())
+                return EngineResult(moving = true, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList(), grid = emptyArray(), stable = false, reason = "moving")
             }
 
             val halfW = WORK_W / 2
@@ -169,8 +192,7 @@ object ZeroMistakeEngine {
             }
 
             if (bestHits < 6) {
-                // keep prevMoves on transient failure
-                return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList())
+                return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList(), grid = emptyArray(), stable = false, reason = "no_board")
             }
 
             val cellW = (basePitchWork * bestScale).roundToInt().coerceIn(24, 96)
@@ -191,7 +213,7 @@ object ZeroMistakeEngine {
             try {
                 for ((c, st) in scaledTpls) {
                     Imgproc.matchTemplate(workGray, st.innerGray, resMat, Imgproc.TM_CCOEFF_NORMED)
-                    val peaks = extractNmsPeaks(resMat, 0.72f, minDistWork, 120)
+                    val peaks = extractNmsPeaks(resMat, 0.70f, minDistWork, 120)
                     for (p in peaks) rawCands.add(CandidatePeak(p.px, p.py, c, p.score))
                 }
             } finally {
@@ -239,15 +261,33 @@ object ZeroMistakeEngine {
                     }
                 }
 
-                if (bestC == -1 || bestRgbCorr < 0.72f || bestRgbDiff > 40f) continue
-                if (scaledTpls.size > 1 && (bestRgbCorr - secondRgbCorr) < 0.05f) continue
-
-                val stBest = scaledTpls[bestC] ?: continue
-                val edgeCorr = evalPatchEdge(edgeFloats, WORK_W, px, py, inSz, stBest.innerEdgeVec)
-                if (edgeCorr < 0.45f) continue
+                if (bestC == -1 || bestRgbCorr < 0.70f || bestRgbDiff > 40f) continue
 
                 val cx = px + inSz / 2f
                 val cy = py + inSz / 2f
+
+                val hsvPatchSz = (inSz * 0.40f).roundToInt().coerceAtLeast(6)
+                val hsvX0 = (cx - hsvPatchSz / 2f).roundToInt().coerceIn(0, WORK_W - 1)
+                val hsvY0 = (cy - hsvPatchSz / 2f).roundToInt().coerceIn(0, workH - 1)
+                val hsvW = minOf(hsvPatchSz, WORK_W - hsvX0)
+                val hsvH = minOf(hsvPatchSz, workH - hsvY0)
+                val hsvStats = meanHsvPatch(rgbBytes, WORK_W, workH, hsvX0, hsvY0, hsvW, hsvH)
+                val hsvColor = if (hsvStats.s < 70f || hsvStats.v < 50f) 0 else hueToColor(hsvStats.h)
+                val templateMargin = bestRgbCorr - secondRgbCorr
+                var resolvedColor = bestC
+                if (hsvColor != 0 && hsvColor != bestC) {
+                    if (hsvStats.s > 120f && templateMargin < 0.15f) {
+                        resolvedColor = hsvColor
+                    }
+                }
+                if (hsvColor == 0) continue
+                if (resolvedColor == bestC && templateMargin < 0.05f && scaledTpls.size > 1) continue
+                if (resolvedColor != bestC && templateMargin >= 0.15f && templateMargin < 0.05f) continue
+
+                val stBest = scaledTpls[resolvedColor] ?: scaledTpls[bestC] ?: continue
+                val edgeCorr = evalPatchEdge(edgeFloats, WORK_W, px, py, inSz, stBest.innerEdgeVec)
+                if (edgeCorr < 0.45f) continue
+
                 val ox0 = (cx - outSz / 2f).roundToInt()
                 val oy0 = (cy - outSz / 2f).roundToInt()
                 val movable = if (ox0 >= 0 && oy0 >= 0 && ox0 + outSz <= WORK_W && oy0 + outSz <= workH) {
@@ -255,12 +295,11 @@ object ZeroMistakeEngine {
                     oCorr >= 0.58f && ringDiff <= 46f
                 } else false
 
-                verified.add(VerifiedGem(cx, cy, bestC, movable, bestRgbCorr))
+                verified.add(VerifiedGem(cx, cy, resolvedColor, movable, bestRgbCorr))
             }
 
             if (verified.size < 8) {
-                // keep prevMoves on transient failure
-                return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList())
+                return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList(), grid = emptyArray(), stable = false, reason = "gems_lt_8")
             }
 
             val dxs = mutableListOf<Float>()
@@ -275,11 +314,13 @@ object ZeroMistakeEngine {
                     if (dx < cellW * 0.25f && dy in (cellW * 0.75f)..(cellW * 1.25f)) dys.add(dy)
                 }
             }
-            val pitchX = if (dxs.size >= 3) median(dxs) else cellW.toFloat()
-            val pitchY = if (dys.size >= 3) median(dys) else cellW.toFloat()
+            val pitchX = if (dxs.size >= 3) robustMedian(dxs) else cellW.toFloat()
+            val pitchY = if (dys.size >= 3) robustMedian(dys) else cellW.toFloat()
 
-            val phaseX = circularPhase(verified.map { it.cx }, pitchX)
-            val phaseY = circularPhase(verified.map { it.cy }, pitchY)
+            val phaseX0 = circularPhase(verified.map { it.cx }, pitchX)
+            val phaseY0 = circularPhase(verified.map { it.cy }, pitchY)
+            val phaseX = refinePhase(verified.map { it.cx }, pitchX, phaseX0)
+            val phaseY = refinePhase(verified.map { it.cy }, pitchY, phaseY0)
 
             val snapped = mutableListOf<VerifiedGem>()
             for (g in verified) {
@@ -287,7 +328,7 @@ object ZeroMistakeEngine {
                 val rIdx = ((g.cy - phaseY) / pitchY).roundToInt()
                 val ex = abs(g.cx - (phaseX + cIdx * pitchX))
                 val ey = abs(g.cy - (phaseY + rIdx * pitchY))
-                if (ex <= pitchX * 0.18f && ey <= pitchY * 0.18f) {
+                if (ex <= pitchX * 0.22f && ey <= pitchY * 0.22f) {
                     g.rRaw = rIdx
                     g.cRaw = cIdx
                     snapped.add(g)
@@ -295,18 +336,20 @@ object ZeroMistakeEngine {
             }
 
             if (snapped.size < 8) {
-                // keep prevMoves on transient failure
-                return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList())
+                return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList(), grid = emptyArray(), stable = false, reason = "snap_lt_8")
             }
 
             val minR = snapped.minOf { it.rRaw }
             val maxR = snapped.maxOf { it.rRaw }
             val minC = snapped.minOf { it.cRaw }
             val maxC = snapped.maxOf { it.cRaw }
-            val rows = (maxR - minR + 1).coerceIn(1, 15)
-            val cols = (maxC - minC + 1).coerceIn(1, 15)
+            val rows = (maxR - minR + 1).coerceIn(3, 12)
+            val cols = (maxC - minC + 1).coerceIn(3, 12)
 
-            val colorGrid = Array(rows) { IntArray(cols) { -1 } }
+            val originX = phaseX + minC * pitchX
+            val originY = phaseY + minR * pitchY
+
+            val colorGrid = Array(rows) { IntArray(cols) { HOLE } }
             val movableGrid = Array(rows) { BooleanArray(cols) }
             val bestGridScore = Array(rows) { FloatArray(cols) { -1f } }
 
@@ -320,67 +363,112 @@ object ZeroMistakeEngine {
                 }
             }
 
-            val rawMoves = mutableListOf<FiveMatchMove>()
-            if (run { invalidateMatch3(colorGrid); true }) {
-                val originX = phaseX + minC * pitchX
-                val originY = phaseY + minR * pitchY
-                fun toScreen(rr: Int, cc: Int): PointF {
-                    val wx = originX + cc * pitchX
-                    val wy = originY + rr * pitchY
-                    return PointF(wx / scale, roiTop + wy / scale)
-                }
-
-                val sim = Array(rows) { r -> IntArray(cols) { c -> colorGrid[r][c] } }
-                val dirs = arrayOf(intArrayOf(0, 1), intArrayOf(1, 0))
-                val seen = HashSet<String>()
-
-                for (r in 0 until rows) {
-                    for (c in 0 until cols) {
-                        val c1 = sim[r][c]
-                        if (c1 <= 0 || !movableGrid[r][c]) continue
-                        for (d in dirs) {
-                            val nr = r + d[0]
-                            val nc = c + d[1]
-                            if (nr >= rows || nc >= cols) continue
-                            val c2 = sim[nr][nc]
-                            if (c2 <= 0 || !movableGrid[nr][nc] || c1 == c2) continue
-
-                            sim[r][c] = c2
-                            sim[nr][nc] = c1
-
-                            val l1 = collectFiveLine(sim, r, c)
-                            if (l1.isNotEmpty() && seen.add("$r,$c,$nr,$nc")) {
-                                val tgt = toScreen(r, c)
-                                val src = toScreen(nr, nc)
-                                rawMoves.add(FiveMatchMove(tgt.x, tgt.y, src.x, src.y, c2, l1.map { toScreen(it.first, it.second) }))
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    val cx = originX + c * pitchX
+                    val cy = originY + r * pitchY
+                    val sample = classifyCell(rgbBytes, WORK_W, workH, cx, cy, pitchX, pitchY)
+                    if (bestGridScore[r][c] < 0f) {
+                        colorGrid[r][c] = sample.code
+                        movableGrid[r][c] = sample.movable
+                    } else {
+                        when (sample.code) {
+                            HOLE -> {
+                                colorGrid[r][c] = HOLE
+                                movableGrid[r][c] = false
                             }
-                            val l2 = collectFiveLine(sim, nr, nc)
-                            if (l2.isNotEmpty() && seen.add("$nr,$nc,$r,$c")) {
-                                val tgt = toScreen(nr, nc)
-                                val src = toScreen(r, c)
-                                rawMoves.add(FiveMatchMove(tgt.x, tgt.y, src.x, src.y, c1, l2.map { toScreen(it.first, it.second) }))
+                            BLOCKED, SPECIAL -> {
+                                colorGrid[r][c] = sample.code
+                                movableGrid[r][c] = false
                             }
-
-                            sim[r][c] = c1
-                            sim[nr][nc] = c2
+                            in 1..5 -> {
+                                colorGrid[r][c] = sample.code
+                                movableGrid[r][c] = sample.movable
+                            }
+                            else -> {
+                            }
                         }
                     }
                 }
             }
 
-            val tol = (pitchX / scale) * 0.35f
-            val confirmed = rawMoves.filter { m ->
-                prevMoves.any { pm ->
-                    pm.color == m.color &&
-                        hypot((pm.targetX - m.targetX).toDouble(), (pm.targetY - m.targetY).toDouble()) < tol &&
-                        hypot((pm.sourceX - m.sourceX).toDouble(), (pm.sourceY - m.sourceY).toDouble()) < tol
+            val existingMatch3 = hasExistingMatch3(colorGrid)
+            val reason = if (existingMatch3) "existing_match3" else "ok"
+
+            val gridHash = computeGridHash(rows, cols, colorGrid, movableGrid)
+            val stable = prevGridHash != null && prevGridHash == gridHash
+            prevGridHash = gridHash
+
+            fun toScreen(rr: Int, cc: Int): PointF {
+                val wx = originX + cc * pitchX
+                val wy = originY + rr * pitchY
+                return PointF(wx / scale, roiTop + wy / scale)
+            }
+
+            val sim = Array(rows) { r -> IntArray(cols) { c -> colorGrid[r][c] } }
+            val dirs = arrayOf(intArrayOf(0, 1), intArrayOf(1, 0))
+
+            data class ScoredMove(val move: FiveMatchMove, val lineLen: Int, val key: String)
+
+            val scoredMoves = mutableListOf<ScoredMove>()
+
+            fun addMove(r1: Int, c1: Int, r2: Int, c2: Int, line: List<Pair<Int, Int>>, color: Int) {
+                if (line.size < 5) return
+                val aR = minOf(r1, r2)
+                val aC = minOf(c1, c2)
+                val bR = maxOf(r1, r2)
+                val bC = maxOf(c1, c2)
+                val key = "$aR,$aC|$bR,$bC"
+                val tgt = toScreen(r1, c1)
+                val src = toScreen(r2, c2)
+                val move = FiveMatchMove(tgt.x, tgt.y, src.x, src.y, color, line.map { toScreen(it.first, it.second) })
+                val existingIndex = scoredMoves.indexOfFirst { it.key == key }
+                if (existingIndex < 0) {
+                    scoredMoves.add(ScoredMove(move, line.size, key))
+                } else if (line.size > scoredMoves[existingIndex].lineLen) {
+                    scoredMoves[existingIndex] = ScoredMove(move, line.size, key)
                 }
             }
-            prevMoves = rawMoves
 
-            val gemsOut = snapped.map {
-                DetectedGem(it.cx / scale, roiTop + it.cy / scale, it.color, it.movable)
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    val c1 = sim[r][c]
+                    if (c1 !in 1..5 || !movableGrid[r][c]) continue
+                    for (d in dirs) {
+                        val nr = r + d[0]
+                        val nc = c + d[1]
+                        if (nr >= rows || nc >= cols) continue
+                        val c2 = sim[nr][nc]
+                        if (c2 !in 1..5 || !movableGrid[nr][nc] || c1 == c2) continue
+
+                        sim[r][c] = c2
+                        sim[nr][nc] = c1
+
+                        val l1 = collectFiveLine(sim, r, c)
+                        if (l1.isNotEmpty()) addMove(r, c, nr, nc, l1, c2)
+                        val l2 = collectFiveLine(sim, nr, nc)
+                        if (l2.isNotEmpty()) addMove(nr, nc, r, c, l2, c1)
+
+                        sim[r][c] = c1
+                        sim[nr][nc] = c2
+                    }
+                }
             }
+
+            scoredMoves.sortByDescending { it.lineLen }
+            val rawMoves = scoredMoves.map { it.move }
+
+            val gemsOut = mutableListOf<DetectedGem>()
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    val code = colorGrid[r][c]
+                    if (code in 1..5) {
+                        val p = toScreen(r, c)
+                        gemsOut.add(DetectedGem(p.x, p.y, code, movableGrid[r][c]))
+                    }
+                }
+            }
+
             return EngineResult(
                 moving = false,
                 rows = rows,
@@ -388,7 +476,10 @@ object ZeroMistakeEngine {
                 cellW = pitchX / scale,
                 cellH = pitchY / scale,
                 gems = gemsOut,
-                moves = confirmed
+                moves = rawMoves,
+                grid = colorGrid,
+                stable = stable,
+                reason = reason
             )
         } finally {
             rgba.release()
@@ -636,6 +727,14 @@ object ZeroMistakeEngine {
         return if (s.size % 2 == 1) s[m] else (s[m - 1] + s[m]) / 2f
     }
 
+    private fun robustMedian(list: List<Float>): Float {
+        if (list.isEmpty()) return 0f
+        val first = median(list)
+        if (first <= 1e-3f) return first
+        val filtered = list.filter { it in (first * 0.7f)..(first * 1.3f) }
+        return if (filtered.size >= 3) median(filtered) else first
+    }
+
     private fun circularPhase(vals: List<Float>, pitch: Float): Float {
         if (vals.isEmpty() || pitch <= 1e-3f) return 0f
         var sx = 0.0
@@ -651,35 +750,184 @@ object ZeroMistakeEngine {
         return (theta * pitch / (2.0 * PI)).toFloat()
     }
 
-    private fun invalidateMatch3(grid: Array<IntArray>) {
-        val rows = grid.size
-        val cols = grid[0].size
-        val kill = Array(rows) { BooleanArray(cols) }
+    private fun refinePhase(vals: List<Float>, pitch: Float, initialPhase: Float): Float {
+        if (vals.isEmpty() || pitch <= 1e-3f) return initialPhase
+        var phase = initialPhase
+        repeat(2) {
+            var sum = 0.0
+            var count = 0
+            for (v in vals) {
+                val idx = ((v - phase) / pitch).roundToInt()
+                val err = v - (phase + idx * pitch)
+                sum += err
+                count++
+            }
+            if (count > 0) {
+                phase += (sum / count).toFloat()
+                phase = ((phase % pitch) + pitch) % pitch
+            }
+        }
+        return phase
+    }
+
+    private fun rgbToHsv(r: Int, g: Int, b: Int): FloatArray {
+        val rf = r / 255f
+        val gf = g / 255f
+        val bf = b / 255f
+        val maxC = maxOf(rf, gf, bf)
+        val minC = minOf(rf, gf, bf)
+        val delta = maxC - minC
+        val v = maxC * 255f
+        val s = if (maxC <= 1e-6f) 0f else (delta / maxC) * 255f
+        var hDeg = 0f
+        if (delta > 1e-6f) {
+            hDeg = when (maxC) {
+                rf -> ((gf - bf) / delta) * 60f
+                gf -> ((bf - rf) / delta + 2f) * 60f
+                else -> ((rf - gf) / delta + 4f) * 60f
+            }
+            if (hDeg < 0f) hDeg += 360f
+        }
+        return floatArrayOf(hDeg / 2f, s, v)
+    }
+
+    private fun hueToColor(h: Float): Int {
+        return when {
+            h < 10f || h >= 170f -> 1
+            h >= 15f && h < 35f -> 2
+            h >= 35f && h < 85f -> 3
+            h >= 85f && h < 135f -> 4
+            h >= 135f && h < 170f -> 5
+            else -> 0
+        }
+    }
+
+    private fun meanHsvPatch(
+        rgbBytes: ByteArray,
+        imgW: Int,
+        imgH: Int,
+        x0: Int,
+        y0: Int,
+        w: Int,
+        h: Int
+    ): HsvStats {
+        val cx0 = x0.coerceIn(0, imgW - 1)
+        val cy0 = y0.coerceIn(0, imgH - 1)
+        val cx1 = (x0 + w).coerceIn(0, imgW)
+        val cy1 = (y0 + h).coerceIn(0, imgH)
+        if (cx1 <= cx0 || cy1 <= cy0) return HsvStats(0f, 0f, 0f, 0f)
+        val hues = FloatArray((cx1 - cx0) * (cy1 - cy0))
+        var idx = 0
+        var sumSin = 0.0
+        var sumCos = 0.0
+        var sumS = 0.0
+        var sumV = 0.0
+        var count = 0
+        for (y in cy0 until cy1) {
+            for (x in cx0 until cx1) {
+                val ii = (y * imgW + x) * 3
+                val r = rgbBytes[ii].toInt() and 0xFF
+                val g = rgbBytes[ii + 1].toInt() and 0xFF
+                val b = rgbBytes[ii + 2].toInt() and 0xFF
+                val hsv = rgbToHsv(r, g, b)
+                hues[idx++] = hsv[0]
+                val ang = Math.toRadians((hsv[0] * 2.0))
+                sumSin += sin(ang)
+                sumCos += cos(ang)
+                sumS += hsv[1]
+                sumV += hsv[2]
+                count++
+            }
+        }
+        if (count == 0) return HsvStats(0f, 0f, 0f, 0f)
+        var meanH = (atan2(sumSin, sumCos) * 180.0 / PI / 2.0).toFloat()
+        if (meanH < 0f) meanH += 180f
+        val meanS = (sumS / count).toFloat()
+        val meanV = (sumV / count).toFloat()
+        var varSum = 0.0
+        for (i in 0 until count) {
+            var d = hues[i] - meanH
+            while (d > 90f) d -= 180f
+            while (d < -90f) d += 180f
+            varSum += d * d
+        }
+        val hueStd = sqrt(varSum / count).toFloat()
+        return HsvStats(meanH, meanS, meanV, hueStd)
+    }
+
+    private fun classifyCell(
+        rgbBytes: ByteArray,
+        imgW: Int,
+        imgH: Int,
+        cx: Float,
+        cy: Float,
+        pitchX: Float,
+        pitchY: Float
+    ): CellSample {
+        val centreSz = (minOf(pitchX, pitchY) * 0.30f).roundToInt().coerceAtLeast(6)
+        val centreX0 = (cx - centreSz / 2f).roundToInt()
+        val centreY0 = (cy - centreSz / 2f).roundToInt()
+        val stats = meanHsvPatch(rgbBytes, imgW, imgH, centreX0, centreY0, centreSz, centreSz)
+
+        val cellX0 = (cx - pitchX / 2f).roundToInt().coerceIn(0, imgW - 1)
+        val cellY0 = (cy - pitchY / 2f).roundToInt().coerceIn(0, imgH - 1)
+        val cellX1 = (cx + pitchX / 2f).roundToInt().coerceIn(0, imgW)
+        val cellY1 = (cy + pitchY / 2f).roundToInt().coerceIn(0, imgH)
+        val ringThreshX = (pitchX * 0.15f).coerceAtLeast(1f)
+        val ringThreshY = (pitchY * 0.15f).coerceAtLeast(1f)
+        var ringCount = 0
+        var ringWhiteBrown = 0
+        for (y in cellY0 until cellY1) {
+            for (x in cellX0 until cellX1) {
+                val isRing = (x - cellX0) < ringThreshX || (cellX1 - 1 - x) < ringThreshX || (y - cellY0) < ringThreshY || (cellY1 - 1 - y) < ringThreshY
+                if (!isRing) continue
+                val ii = (y * imgW + x) * 3
+                val r = rgbBytes[ii].toInt() and 0xFF
+                val g = rgbBytes[ii + 1].toInt() and 0xFF
+                val b = rgbBytes[ii + 2].toInt() and 0xFF
+                val hsv = rgbToHsv(r, g, b)
+                ringCount++
+                val isWhiteGray = hsv[1] < 50f && hsv[2] > 150f
+                val isBrown = hsv[0] in 10f..25f && hsv[1] in 80f..200f && hsv[2] in 50f..150f
+                if (isWhiteGray || isBrown) ringWhiteBrown++
+            }
+        }
+        val ringRatio = if (ringCount > 0) ringWhiteBrown.toFloat() / ringCount.toFloat() else 0f
+        val movable = ringRatio <= 0.35f
+
+        val code: Int
+        when {
+            stats.v < 55f && stats.s < 50f -> code = HOLE
+            stats.hueStd > 30f -> code = SPECIAL
+            stats.s > 100f -> {
+                val hc = hueToColor(stats.h)
+                code = if (hc != 0) hc else SPECIAL
+            }
+            stats.s < 70f -> code = BLOCKED
+            else -> {
+                val hc = hueToColor(stats.h)
+                code = if (hc != 0) hc else BLOCKED
+            }
+        }
+        val finalMovable = code in 1..5 && movable
+        return CellSample(code, finalMovable, stats.h, stats.s, stats.v, stats.hueStd, ringRatio)
+    }
+
+    private fun computeGridHash(rows: Int, cols: Int, grid: Array<IntArray>, movableGrid: Array<BooleanArray>): String {
+        val sb = StringBuilder()
+        sb.append(rows).append('x').append(cols).append('|')
         for (r in 0 until rows) {
-            var c = 0
-            while (c < cols) {
-                val v = grid[r][c]
-                var e = c
-                while (v >= 0 && e + 1 < cols && grid[r][e + 1] == v) e++
-                if (v >= 0 && e - c + 1 >= 3) for (k in c..e) kill[r][k] = true
-                c = e + 1
+            for (c in 0 until cols) {
+                sb.append(grid[r][c]).append(if (movableGrid[r][c]) '1' else '0').append(',')
             }
+            sb.append(';')
         }
-        for (c in 0 until cols) {
-            var r = 0
-            while (r < rows) {
-                val v = grid[r][c]
-                var e = r
-                while (v >= 0 && e + 1 < rows && grid[e + 1][c] == v) e++
-                if (v >= 0 && e - r + 1 >= 3) for (k in r..e) kill[k][c] = true
-                r = e + 1
-            }
-        }
-        for (r in 0 until rows) for (c in 0 until cols) if (kill[r][c]) grid[r][c] = -1
+        return sb.toString()
     }
 
     private fun hasExistingMatch3(grid: Array<IntArray>): Boolean {
         val rows = grid.size
+        if (rows == 0) return false
         val cols = grid[0].size
         for (r in 0 until rows) {
             var run = 1
