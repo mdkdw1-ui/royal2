@@ -16,12 +16,16 @@ import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.AudioManager
 import android.media.ImageReader
+import android.media.ToneGenerator
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
@@ -85,6 +89,9 @@ class SolverService : Service() {
 
     private var lastResult = EngineResult(false, 0, 0, 0f, 0f, emptyList(), emptyList())
     private val scanIntervalMs = 380L
+    // 마지막으로 알린 5매치의 키. 같은 수가 계속 보여도 매번 울리지 않고,
+    // 수가 바뀌거나 사라졌다가 다시 생겼을 때만 알린다.
+    private var lastAnnouncedMoveKey: String? = null
     private var scanRunnable: Runnable? = null
 
     inner class SolverBinder : Binder() {
@@ -232,6 +239,27 @@ class SolverService : Service() {
         }
     }
 
+    // 5매치를 찾은 즉시 진동 + 삐 소리로 알린다. 화살표만 그려 두면
+    // 사용자가 화면을 보고 있지 않을 때 놓치기 때문이다.
+    private fun notifyFiveMatch() {
+        try {
+            val vib = getSystemService(VIBRATOR_SERVICE) as? Vibrator
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vib?.vibrate(VibrationEffect.createOneShot(180, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vib?.vibrate(180)
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80)
+            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 180)
+            mainHandler.postDelayed({ try { tone.release() } catch (_: Exception) {} }, 400)
+        } catch (_: Exception) {
+        }
+    }
+
     private fun performScanOnce() {
         if (!isOpenCVReady || isScanning) return
         if (!useRemoteServer && !GemTemplateStore.isReady()) return
@@ -249,9 +277,19 @@ class SolverService : Service() {
                     ZeroMistakeEngine.analyze(bmp)
                 }
                 lastResult = res
+                val moveKey = res.moves.firstOrNull()?.let {
+                    "${it.color}|${it.targetX}|${it.targetY}|${it.sourceX}|${it.sourceY}"
+                }
+                val isNewMove = moveKey != null && moveKey != lastAnnouncedMoveKey
+                if (moveKey == null) lastAnnouncedMoveKey = null
+                if (isNewMove) lastAnnouncedMoveKey = moveKey
                 mainHandler.post {
                     overlayView?.updateResult(res)
                     refreshControlUI()
+                    if (isNewMove) {
+                        notifyFiveMatch()
+                        Toast.makeText(applicationContext, "5매치 발견!", Toast.LENGTH_SHORT).show()
+                    }
                 }
             } finally {
                 bmp.recycle()
