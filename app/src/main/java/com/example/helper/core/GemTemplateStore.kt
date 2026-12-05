@@ -134,7 +134,15 @@ object GemTemplateStore {
     fun isReady(): Boolean = synchronized(lock) { (1..4).all { templates.containsKey(it) } }
     fun nextMissingColor(): Int? = synchronized(lock) { (1..4).firstOrNull { !templates.containsKey(it) } }
 
-    fun snapshot(): Map<Int, GemTemplateData> = synchronized(lock) { HashMap(templates) }
+    // 스냅샷은 Mat을 복제해서 반환한다. 호출자가 사용 중일 때
+    // clearAll()/registerFromTap()이 원본 Mat을 release해도
+    // 네이티브 크래시(use-after-release)가 나지 않게 하기 위함이다.
+    // 호출자는 사용 후 각 데이터의 release()를 불러야 한다.
+    fun snapshot(): Map<Int, GemTemplateData> = synchronized(lock) {
+        templates.mapValues { (_, d) ->
+            GemTemplateData(d.color, d.rgb64.clone(), d.gray64.clone(), d.edge64.clone(), d.pngBytes)
+        }
+    }
 
     fun release() {
         synchronized(lock) {
@@ -210,6 +218,52 @@ object GemTemplateStore {
             return (r * 0.299f + g * 0.587f + b * 0.114f)
         }
 
+        // 터치 지점 젬의 중심 색을 5x5 평균으로 구한다.
+        fun rgbAt(x: Int, y: Int): FloatArray {
+            val p = bitmap.getPixel(x.coerceIn(0, w - 1), y.coerceIn(0, h - 1))
+            return floatArrayOf(((p shr 16) and 0xFF).toFloat(), ((p shr 8) and 0xFF).toFloat(), (p and 0xFF).toFloat())
+        }
+        val centreRgb = FloatArray(3)
+        run {
+            var n = 0
+            for (dy in -2..2) for (dx in -2..2) {
+                val c = rgbAt(tx + dx, ty + dy)
+                centreRgb[0] += c[0]; centreRgb[1] += c[1]; centreRgb[2] += c[2]; n++
+            }
+            centreRgb[0] /= n; centreRgb[1] /= n; centreRgb[2] /= n
+        }
+        fun colourDist(x: Int, y: Int): Float {
+            val c = rgbAt(x, y)
+            val dr = c[0] - centreRgb[0]
+            val dg = c[1] - centreRgb[1]
+            val db = c[2] - centreRgb[2]
+            return sqrt(dr * dr + dg * dg + db * db)
+        }
+
+        // 색이 바뀌는 지점을 젬 경계로 본다. 예전의 '가장 어두운 픽셀'
+        // 방식은 이웃 젬의 어두운 가장자리나 보드 금색 테두리를 경계로
+        // 잘못 잡아 중심이 20~30px 어긋났고, 그게 템플릿이 이웃 젬을
+        // 포함하고 색 판정이 틀리는 원인이었다.
+        fun findEdgeByColour(dxSign: Int, dySign: Int): Int {
+            var run = 0
+            var d = minD
+            while (d <= maxD) {
+                var sum = 0f
+                var n = 0
+                for (k in -4..4 step 2) {
+                    val px = tx + dxSign * d + (if (dxSign == 0) k else 0)
+                    val py = ty + dySign * d + (if (dySign == 0) k else 0)
+                    sum += colourDist(px, py); n++
+                }
+                if (sum / n > 70f) {
+                    run++
+                    if (run >= 2) return d - 2
+                } else run = 0
+                d += 2
+            }
+            return -1
+        }
+
         fun findBorder(dxSign: Int, dySign: Int): Int {
             var bestD = (pitch * 0.5f).roundToInt()
             var bestVal = Float.MAX_VALUE
@@ -228,10 +282,11 @@ object GemTemplateStore {
             return bestD
         }
 
-        val dLeft = findBorder(-1, 0)
-        val dRight = findBorder(1, 0)
-        val dTop = findBorder(0, -1)
-        val dBot = findBorder(0, 1)
+        // 색 경계를 우선 쓰고, 못 찾은 방향만 어두운 픽셀 방식으로 보완한다.
+        val dLeft = findEdgeByColour(-1, 0).takeIf { it >= 0 } ?: findBorder(-1, 0)
+        val dRight = findEdgeByColour(1, 0).takeIf { it >= 0 } ?: findBorder(1, 0)
+        val dTop = findEdgeByColour(0, -1).takeIf { it >= 0 } ?: findBorder(0, -1)
+        val dBot = findEdgeByColour(0, 1).takeIf { it >= 0 } ?: findBorder(0, 1)
 
         val cx = ((tx - dLeft) + (tx + dRight)) / 2f
         val cy = ((ty - dTop) + (ty + dBot)) / 2f
