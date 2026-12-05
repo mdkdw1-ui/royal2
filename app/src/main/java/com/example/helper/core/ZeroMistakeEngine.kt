@@ -58,11 +58,16 @@ object ZeroMistakeEngine {
 
     private var prevWorkGray: Mat? = null
     private var prevGridHash: String? = null
+    // Cached coarse template scale: pitch is fixed per phone, so the
+    // 7-scale search only needs to run once. Reused while it still
+    // finds the board; resetTemporal() (register/clear) clears it.
+    private var cachedBestScale: Float? = null
 
     fun resetTemporal() {
         prevWorkGray?.release()
         prevWorkGray = null
         prevGridHash = null
+        cachedBestScale = null
     }
 
     private data class ScaledTemplate(
@@ -166,8 +171,9 @@ object ZeroMistakeEngine {
 
             val tmpTpl = Mat()
             val tmpRes = Mat()
+            val scalesToTry = cachedBestScale?.let { floatArrayOf(it) } ?: SCALE_CANDIDATES
             try {
-                for (s in SCALE_CANDIDATES) {
+                for (s in scalesToTry) {
                     val inSzH = (basePitchWork * s * 0.5f * (40f / 64f)).roundToInt().coerceAtLeast(10)
                     if (inSzH >= minOf(halfW, halfH) - 4) continue
                     val minDist = (inSzH * 1.1f).roundToInt().coerceAtLeast(6)
@@ -192,6 +198,13 @@ object ZeroMistakeEngine {
                 tmpTpl.release()
                 tmpRes.release()
             }
+
+            if (bestHits < 6 && cachedBestScale != null) {
+                // Cached scale stopped finding the board: redo the full search once.
+                cachedBestScale = null
+                return analyze(fullBitmap)
+            }
+            cachedBestScale = bestScale
 
             if (bestHits < 6) {
                 return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList(), grid = emptyArray(), stable = false, reason = "no_board")
