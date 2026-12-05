@@ -109,6 +109,7 @@ object ZeroMistakeEngine {
     fun analyze(fullBitmap: Bitmap): EngineResult {
         val templates = GemTemplateStore.snapshot()
         if (templates.size < 4) {
+            templates.values.forEach { it.release() }
             return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList(), grid = emptyArray(), stable = false, reason = "need_gems")
         }
 
@@ -629,6 +630,9 @@ object ZeroMistakeEngine {
             workEdge.release()
             diffMat.release()
             scaledTpls.values.forEach { it.release() }
+            // snapshot()은 복제본을 반환하므로 여기서 release한다.
+            // (원본을 release하면 스토어의 템플릿이 망가진다.)
+            templates.values.forEach { it.release() }
         }
     }
 
