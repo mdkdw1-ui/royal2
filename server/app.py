@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, Response
 
 cv2.setNumThreads(1)
 
-VERSION = "2.0"
+VERSION = "2.1"
 
 app = FastAPI(title="Royal2 Zero-Mistake Vision Server v2")
 
@@ -33,7 +33,10 @@ COLOR_BGR = {
 # Cell codes (v2, shared with Kotlin):
 # -1 = HOLE (playable-board background / unplayable empty cell)
 # -2 = BLOCKED (box / stone / vase / nest and other obstacles, no colour, not movable)
-#  0 = SPECIAL (rocket / bomb / TNT / light ball / propeller, no colour, not movable for 5-match)
+#  0 = SPECIAL (rocket / bomb / TNT / light ball / propeller, no colour).
+#      A SPECIAL can be swapped with a movable normal gem for a 5-match:
+#      the line is evaluated only where the normal gem lands, never where
+#      the SPECIAL lands.
 #  1..5 = normal gem (red 1, yellow 2, green 3, blue 4, purple 5)
 # movable is a separate flag. A locked normal gem (chain / ice) keeps its
 # colour and has movable=False: it cannot be a swap pair, but it can be a
@@ -252,6 +255,26 @@ class ZeroMistakeServerEngine:
         return None
 
     @staticmethod
+    def _circular_mean_hue(h_patch: np.ndarray) -> float:
+        # OpenCV Hue is circular with period 180 (red wraps 179 -> 0).
+        # A plain np.mean() of a red patch mixing H 0..5 and 170..179
+        # lands near 40-48 (yellow/green). Average the doubled angle
+        # instead: angle = 2*pi*H/180, mean sin/cos, atan2 back to 0..179.
+        if h_patch.size == 0:
+            return 0.0
+        h = h_patch.astype(np.float64).ravel()
+        angles = 2.0 * np.pi * h / 180.0
+        mean_cos = float(np.mean(np.cos(angles)))
+        mean_sin = float(np.mean(np.sin(angles)))
+        r_len = math.sqrt(mean_cos * mean_cos + mean_sin * mean_sin)
+        if r_len < 1e-6:
+            return float(np.mean(h))
+        hue = math.atan2(mean_sin, mean_cos) * 180.0 / (2.0 * math.pi)
+        if hue < 0:
+            hue += 180.0
+        return float(hue)
+
+    @staticmethod
     def _circular_hue_std(h_patch: np.ndarray) -> float:
         if h_patch.size == 0:
             return 0.0
@@ -295,7 +318,7 @@ class ZeroMistakeServerEngine:
             patch = cell[sy:sy + h, sx:sx + w]
             if patch.size == 0:
                 return (0.0, 0.0, 0.0), patch
-            mean_h = float(np.mean(patch[:, :, 0].astype(np.float64)))
+            mean_h = ZeroMistakeServerEngine._circular_mean_hue(patch[:, :, 0])
             mean_s = float(np.mean(patch[:, :, 1].astype(np.float64)))
             mean_v = float(np.mean(patch[:, :, 2].astype(np.float64)))
             return (mean_h, mean_s, mean_v), patch
@@ -322,6 +345,22 @@ class ZeroMistakeServerEngine:
             gray30 = (s30 < 50) & (v30 >= 50) & (v30 <= 200)
             brown_gray_ratio = float(np.mean(brown30 | gray30)) if total30 else 0.0
 
+        # Full-cell ratios used to recognise gimmick / background tiles
+        # that a centre-patch HSV colour would misread.
+        cell_h = cell[:, :, 0].astype(np.float64)
+        cell_s = cell[:, :, 1].astype(np.float64)
+        cell_v = cell[:, :, 2].astype(np.float64)
+        cell_total = float(cell_h.size) if cell_h.size else 1.0
+        # Pink shell (closed shell is pink, open shell shows a blue pearl
+        # in the centre): H 140..170, low-mid saturation, bright.
+        pink_ratio = float(np.mean((cell_h >= 140) & (cell_h <= 170) & (cell_s >= 40) & (cell_s <= 130) & (cell_v > 150)))
+        # Light-blue board background (empty board slot): H 90..120,
+        # very low saturation, very bright.
+        board_bg_ratio = float(np.mean((cell_h >= 90) & (cell_h <= 120) & (cell_s >= 10) & (cell_s <= 70) & (cell_v > 170)))
+        # Brown floor outside the board: H 5..25, mid saturation/value.
+        brown_ratio = float(np.mean((cell_h >= 5) & (cell_h <= 25) & (cell_s >= 50) & (cell_s <= 120) & (cell_v >= 120) & (cell_v <= 200)))
+        _ = cell_total
+
         bw_x = max(1, int(round(cw * 0.15)))
         bw_y = max(1, int(round(ch * 0.15)))
         ring_mask = np.ones((ch, cw), dtype=bool)
@@ -346,11 +385,24 @@ class ZeroMistakeServerEngine:
             "ring_white_ratio": ring_white_ratio,
             "ring_brown_ratio": ring_brown_ratio,
             "ring_ratio": ring_ratio,
+            "pink_ratio": pink_ratio,
+            "board_bg_ratio": board_bg_ratio,
+            "brown_ratio": brown_ratio,
         }
 
     def _classify_cell(self, work_hsv: np.ndarray, cx: float, cy: float, pitch_x: float, pitch_y: float, current_color: int) -> Tuple[int, bool, Optional[int]]:
         stats = self._cell_hsv_stats(work_hsv, cx, cy, pitch_x, pitch_y)
         if stats is None:
+            return (-1, False, None)
+        # Pink shell: the open shell's blue pearl centre would read as a
+        # blue gem and a closed shell as purple/HOLE. Pink wins regardless
+        # of the centre colour.
+        if stats["pink_ratio"] > 0.10:
+            return (-2, False, None)
+        # Empty board slot / brown floor outside the board: not a gem.
+        if stats["board_bg_ratio"] > 0.55:
+            return (-1, False, None)
+        if stats["brown_ratio"] > 0.5:
             return (-1, False, None)
         hsv_color = self._hsv_color(stats["c40_h"], stats["c40_s"], stats["c40_v"])
         movable_ring = stats["ring_ratio"] <= 0.35
@@ -358,7 +410,7 @@ class ZeroMistakeServerEngine:
         c30_v = stats["c30_v"]
         if c30_v < 55 and c30_s < 50:
             return (-1, False, None)
-        if stats["hue_std"] > 30 or (stats["low_s_frac"] > 0.3 and stats["high_s_frac"] > 0.3) or (stats["dark_frac"] > 0.2 and stats["bright_frac"] > 0.2):
+        if stats["hue_std"] > 20 or (stats["low_s_frac"] > 0.3 and stats["high_s_frac"] > 0.3) or (stats["dark_frac"] > 0.2 and stats["bright_frac"] > 0.2):
             return (0, False, None)
         if c30_s < 70 and stats["brown_gray_ratio"] > 0.35:
             return (-2, False, None)
@@ -549,7 +601,7 @@ class ZeroMistakeServerEngine:
             hsv_v = 0.0
             if c40_x1c > c40_x0c and c40_y1c > c40_y0c:
                 hsv_patch = work_hsv[c40_y0c:c40_y1c, c40_x0c:c40_x1c]
-                hsv_h = float(np.mean(hsv_patch[:, :, 0].astype(np.float64)))
+                hsv_h = self._circular_mean_hue(hsv_patch[:, :, 0])
                 hsv_s = float(np.mean(hsv_patch[:, :, 1].astype(np.float64)))
                 hsv_v = float(np.mean(hsv_patch[:, :, 2].astype(np.float64)))
                 hsv_color = self._hsv_color(hsv_h, hsv_s, hsv_v)
@@ -592,7 +644,12 @@ class ZeroMistakeServerEngine:
                 ob_norm = scaled_tpls[best_c]["ob_norm"]
                 o_corr = min(self._pearson_zero_norm(opatch[:, :, ch], ob_norm[ch], n_out) for ch in range(3))
                 ring_diff = float(np.mean(np.abs(opatch.astype(np.float32) - ob.astype(np.float32))[ring_mask]))
-                if o_corr < 0.58 or ring_diff > 46.0:
+                # Outer rim compares the template's neighbours, not
+                # this gem, so different neighbours alone must not lock
+                # it. Only an extreme mismatch (chain/ice covering the
+                # gem) locks it here; _classify_cell's white/brown ring
+                # check is the primary lock detector.
+                if o_corr < 0.20 or ring_diff > 90.0:
                     movable = False
             else:
                 movable = False
@@ -666,8 +723,37 @@ class ZeroMistakeServerEngine:
                 initial_movable = bool(movable_grid[r, c])
                 if current == -1:
                     code, mov, _hsv = self._classify_cell(work_hsv, cx, cy, pitch_x, pitch_y, -1)
-                    color_grid[r, c] = int(code)
-                    movable_grid[r, c] = bool(mov and code in (1, 2, 3, 4, 5))
+                    if code in (1, 2, 3, 4, 5):
+                        # Grid completion must not trust HSV alone: a red
+                        # mailbox or other red gimmick would otherwise fill
+                        # in as a red gem. Require a template RGB match.
+                        best_tpl_corr = 0.0
+                        tpl_px = int(round(cx - in_sz / 2.0))
+                        tpl_py = int(round(cy - in_sz / 2.0))
+                        if tpl_px >= 0 and tpl_py >= 0 and tpl_px + in_sz <= work_w and tpl_py + in_sz <= work_h:
+                            tpl_patch = work_bgr[tpl_py:tpl_py + in_sz, tpl_px:tpl_px + in_sz]
+                            for _c, _st in scaled_tpls.items():
+                                _corr = min(
+                                    self._pearson_zero_norm(tpl_patch[:, :, _ch], _st["ib_norm"][_ch], n_in)
+                                    for _ch in range(3)
+                                )
+                                if _corr > best_tpl_corr:
+                                    best_tpl_corr = _corr
+                        if best_tpl_corr < 0.50:
+                            # Not a gem shape. Occupied by a gimmick ->
+                            # BLOCKED, empty background -> HOLE.
+                            _stats2 = self._cell_hsv_stats(work_hsv, cx, cy, pitch_x, pitch_y)
+                            if _stats2 is not None and (_stats2["board_bg_ratio"] > 0.55 or (_stats2["c40_v"] < 55 and _stats2["c40_s"] < 50)):
+                                color_grid[r, c] = -1
+                            else:
+                                color_grid[r, c] = -2
+                            movable_grid[r, c] = False
+                        else:
+                            color_grid[r, c] = int(code)
+                            movable_grid[r, c] = bool(mov and code in (1, 2, 3, 4, 5))
+                    else:
+                        color_grid[r, c] = int(code)
+                        movable_grid[r, c] = bool(mov and code in (1, 2, 3, 4, 5))
                 else:
                     code, mov, _hsv = self._classify_cell(work_hsv, cx, cy, pitch_x, pitch_y, current)
                     if code in (0, -2):
@@ -681,6 +767,80 @@ class ZeroMistakeServerEngine:
                         movable_grid[r, c] = bool(mov and initial_movable)
                     else:
                         movable_grid[r, c] = bool(mov and initial_movable)
+
+        # Grid expansion: the initial grid spans only the min/max of
+        # template-verified gems, so a whole column/row with no template
+        # gem (e.g. the pink-shell columns) is cut off. Probe up to 3
+        # cells in each of the 4 directions, sampling each new row/column
+        # with _classify_cell. Include it only when a cell is not a HOLE
+        # AND has light-blue board background in its corners, so the
+        # UI above the board and the brown floor cannot expand it.
+        # Stop that direction at the first row/column with no such cell. Cap at 12.
+        for _ in range(3):
+            if cols >= 12:
+                break
+            _codes, _movs = [], []
+            for _r in range(rows):
+                _code, _mov, _ = self._classify_cell(work_hsv, origin_x - pitch_x, origin_y + _r * pitch_y, pitch_x, pitch_y, -1)
+                _st = self._cell_hsv_stats(work_hsv, origin_x - pitch_x, origin_y + _r * pitch_y, pitch_x, pitch_y)
+                _bg = float(_st["board_bg_ratio"]) if _st else 0.0
+                # Board cells have light-blue board background in their
+                # corners. UI above the board and the brown floor below
+                # it do not, so they must not expand the grid.
+                _codes.append(int(_code) if _bg > 0.02 else -1)
+                _movs.append(bool(_mov and _code in (1, 2, 3, 4, 5) and _bg > 0.02))
+            if sum(1 for _code in _codes if _code in (1, 2, 3, 4, 5, -2)) < 2:
+                break
+            color_grid = np.hstack([np.array(_codes, dtype=np.int32).reshape(rows, 1), color_grid])
+            movable_grid = np.hstack([np.array(_movs, dtype=bool).reshape(rows, 1), movable_grid])
+            cols += 1
+            origin_x -= pitch_x
+        for _ in range(3):
+            if cols >= 12:
+                break
+            _codes, _movs = [], []
+            for _r in range(rows):
+                _code, _mov, _ = self._classify_cell(work_hsv, origin_x + cols * pitch_x, origin_y + _r * pitch_y, pitch_x, pitch_y, -1)
+                _st = self._cell_hsv_stats(work_hsv, origin_x + cols * pitch_x, origin_y + _r * pitch_y, pitch_x, pitch_y)
+                _bg = float(_st["board_bg_ratio"]) if _st else 0.0
+                _codes.append(int(_code) if _bg > 0.02 else -1)
+                _movs.append(bool(_mov and _code in (1, 2, 3, 4, 5) and _bg > 0.02))
+            if sum(1 for _code in _codes if _code in (1, 2, 3, 4, 5, -2)) < 2:
+                break
+            color_grid = np.hstack([color_grid, np.array(_codes, dtype=np.int32).reshape(rows, 1)])
+            movable_grid = np.hstack([movable_grid, np.array(_movs, dtype=bool).reshape(rows, 1)])
+            cols += 1
+        for _ in range(3):
+            if rows >= 12:
+                break
+            _codes, _movs = [], []
+            for _c in range(cols):
+                _code, _mov, _ = self._classify_cell(work_hsv, origin_x + _c * pitch_x, origin_y - pitch_y, pitch_x, pitch_y, -1)
+                _st = self._cell_hsv_stats(work_hsv, origin_x + _c * pitch_x, origin_y - pitch_y, pitch_x, pitch_y)
+                _bg = float(_st["board_bg_ratio"]) if _st else 0.0
+                _codes.append(int(_code) if _bg > 0.02 else -1)
+                _movs.append(bool(_mov and _code in (1, 2, 3, 4, 5) and _bg > 0.02))
+            if sum(1 for _code in _codes if _code in (1, 2, 3, 4, 5, -2)) < 2:
+                break
+            color_grid = np.vstack([np.array(_codes, dtype=np.int32).reshape(1, cols), color_grid])
+            movable_grid = np.vstack([np.array(_movs, dtype=bool).reshape(1, cols), movable_grid])
+            rows += 1
+            origin_y -= pitch_y
+        for _ in range(3):
+            if rows >= 12:
+                break
+            _codes, _movs = [], []
+            for _c in range(cols):
+                _code, _mov, _ = self._classify_cell(work_hsv, origin_x + _c * pitch_x, origin_y + rows * pitch_y, pitch_x, pitch_y, -1)
+                _st = self._cell_hsv_stats(work_hsv, origin_x + _c * pitch_x, origin_y + rows * pitch_y, pitch_x, pitch_y)
+                _bg = float(_st["board_bg_ratio"]) if _st else 0.0
+                _codes.append(int(_code) if _bg > 0.02 else -1)
+                _movs.append(bool(_mov and _code in (1, 2, 3, 4, 5) and _bg > 0.02))
+            if sum(1 for _code in _codes if _code in (1, 2, 3, 4, 5, -2)) < 2:
+                break
+            color_grid = np.vstack([color_grid, np.array(_codes, dtype=np.int32).reshape(1, cols)])
+            movable_grid = np.vstack([movable_grid, np.array(_movs, dtype=bool).reshape(1, cols)])
+            rows += 1
 
         existing_match3 = self._has_existing_match3(color_grid)
 
@@ -699,33 +859,52 @@ class ZeroMistakeServerEngine:
         for r in range(rows):
             for c in range(cols):
                 c1 = int(sim[r, c])
-                if c1 <= 0 or not movable_grid[r, c]:
+                if c1 < 0:
+                    continue
+                if c1 == 0:
+                    special1 = True
+                elif movable_grid[r, c]:
+                    special1 = False
+                else:
                     continue
                 for dr, dc in ((0, 1), (1, 0)):
                     nr, nc = r + dr, c + dc
                     if nr >= rows or nc >= cols:
                         continue
                     c2 = int(sim[nr, nc])
-                    if c2 <= 0 or not movable_grid[nr, nc] or c1 == c2:
+                    if c2 < 0:
+                        continue
+                    if c2 == 0:
+                        special2 = True
+                    elif movable_grid[nr, nc]:
+                        special2 = False
+                    else:
+                        continue
+                    if c1 == c2 or (special1 and special2):
                         continue
                     sim[r, c], sim[nr, nc] = c2, c1
-                    line1 = self._five_line(sim, r, c)
-                    line2 = self._five_line(sim, nr, nc)
+                    # Evaluate the line only where the normal gem lands:
+                    # after the swap (r, c) holds c2 and (nr, nc) holds c1.
+                    # A position now holding a SPECIAL is never evaluated.
+                    candidates = []
+                    if not special2:
+                        _line = self._five_line(sim, r, c)
+                        if _line:
+                            candidates.append((_line, (r, c), (nr, nc), c2))
+                    if not special1:
+                        _line = self._five_line(sim, nr, nc)
+                        if _line:
+                            candidates.append((_line, (nr, nc), (r, c), c1))
                     best_line = None
                     best_target = None
                     best_source = None
                     best_color = None
-                    if line1:
-                        best_line = line1
-                        best_target = (r, c)
-                        best_source = (nr, nc)
-                        best_color = c2
-                    if line2:
-                        if best_line is None or len(line2) > len(best_line):
-                            best_line = line2
-                            best_target = (nr, nc)
-                            best_source = (r, c)
-                            best_color = c1
+                    for _line, _target, _source, _color in candidates:
+                        if best_line is None or len(_line) > len(best_line):
+                            best_line = _line
+                            best_target = _target
+                            best_source = _source
+                            best_color = _color
                     if best_line is not None and best_target is not None and best_source is not None:
                         tr, tc = best_target
                         sr, sc = best_source
