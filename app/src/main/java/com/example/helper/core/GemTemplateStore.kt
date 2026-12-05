@@ -230,7 +230,8 @@ object GemTemplateStore {
                 val c = rgbAt(tx + dx, ty + dy)
                 centreRgb[0] += c[0]; centreRgb[1] += c[1]; centreRgb[2] += c[2]; n++
             }
-            centreRgb[0] /= n; centreRgb[1] /= n; centreRgb[2] /= n
+            val nf = n.toFloat()
+            centreRgb[0] = centreRgb[0] / nf; centreRgb[1] = centreRgb[1] / nf; centreRgb[2] = centreRgb[2] / nf
         }
         fun colourDist(x: Int, y: Int): Float {
             val c = rgbAt(x, y)
@@ -255,7 +256,7 @@ object GemTemplateStore {
                     val py = ty + dySign * d + (if (dySign == 0) k else 0)
                     sum += colourDist(px, py); n++
                 }
-                if (sum / n > 70f) {
+                if (sum / n.toFloat() > 70f) {
                     run++
                     if (run >= 2) return d - 2
                 } else run = 0
