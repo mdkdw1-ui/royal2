@@ -297,6 +297,7 @@ class SolverService : Service() {
                 }
             } catch (e: Exception) {
                 AppLogger.e("젬 등록 실패", e)
+                mainHandler.post { Toast.makeText(applicationContext, "젬 등록 실패, 젬 중앙을 다시 터치해 주세요", Toast.LENGTH_SHORT).show() }
             } finally {
                 bmp.recycle()
                 isRegisterBusy = false
@@ -549,10 +550,31 @@ class SolverService : Service() {
                 setTextColor(Color.WHITE)
                 layoutParams = LinearLayout.LayoutParams(0, dpToPx(28), 1f).apply { setMargins(2, 0, 2, 0) }
                 setOnClickListener {
-                    GemTemplateStore.clearAll(ctx)
-                    if (serverUrl.isNotBlank()) bgHandler?.post { RemoteSolverClient.clearGems(serverUrl) }
-                    selectedGemColor = 1
-                    refreshControlUI()
+                    // 초기화는 UI 스레드에서 직접 지우면 안 된다.
+                    // 백그라운드 스캔/미리보기 분석이 템플릿 Mat을 쓰는 중일
+                    // 수 있고, 그때 release하면 네이티브 크래시로 앱이
+                    // 그대로 꺼진다. 백그라운드 핸들러(단일 스레드)에
+                    // 맡기면 진행 중인 스캔이 끝난 뒤에 지워져 안전하다.
+                    // (등록 모드에서는 스캔이 이미 멈춰 있고, 완료를 누르면
+                    // 다시 돌아가야 하므로 isScanEnabled는 건드리지 않는다.)
+                    Toast.makeText(ctx, "초기화 중...", Toast.LENGTH_SHORT).show()
+                    bgHandler?.post {
+                        try {
+                            GemTemplateStore.clearAll(ctx)
+                            if (serverUrl.isNotBlank()) RemoteSolverClient.clearGems(serverUrl)
+                            ZeroMistakeEngine.resetTemporal()
+                            mainHandler.post {
+                                selectedGemColor = 1
+                                refreshControlUI()
+                                Toast.makeText(ctx, "초기화 완료. 젬 4종을 다시 터치하세요", Toast.LENGTH_SHORT).show()
+                            }
+                        } catch (e: Exception) {
+                            AppLogger.e("젬 초기화 실패", e)
+                            mainHandler.post {
+                                Toast.makeText(ctx, "초기화 실패, 다시 눌러주세요", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
                 }
             }.also { ctrlRow.addView(it) }
             Button(ctx).apply {
@@ -669,7 +691,11 @@ class SolverService : Service() {
                     if (useRemoteServer) {
                         bgHandler?.post {
                             for ((c, tpl) in GemTemplateStore.snapshot()) {
-                                RemoteSolverClient.uploadGem(serverUrl, c, GemTemplateStore.pitchRatio, tpl.pngBytes)
+                                try {
+                                    RemoteSolverClient.uploadGem(serverUrl, c, GemTemplateStore.pitchRatio, tpl.pngBytes)
+                                } finally {
+                                    tpl.release()
+                                }
                             }
                         }
                     }
