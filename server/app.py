@@ -11,9 +11,9 @@ import numpy as np
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, Response
 
-cv2.setNumThreads(1)
+cv2.setNumThreads(1)  # measured: 2 threads made matchTemplate slower on this box (60ms -> 132ms/call)
 
-VERSION = "2.1"
+VERSION = "2.3"
 
 app = FastAPI(title="Royal2 Zero-Mistake Vision Server v2")
 
@@ -51,6 +51,11 @@ class ZeroMistakeServerEngine:
         self.prev_gray: Optional[np.ndarray] = None
         self.prev_moves: List[dict] = []
         self.prev_grid_hash: Optional[str] = None
+        # Cached coarse template scale: pitch is fixed per phone, so the
+        # 7-scale search (28 matchTemplate calls, ~70% of analyze time)
+        # only needs to run once. Reused while it still finds the board.
+        self.best_scale: Optional[float] = None
+        self._stats_cache: dict = {}
         self.latest_debug_jpg: Optional[bytes] = None
         self.latest_stats: dict = {"status": "waiting"}
         self.load_templates()
@@ -92,6 +97,7 @@ class ZeroMistakeServerEngine:
             with open(META_PATH, "w", encoding="utf-8") as f:
                 json.dump({"pitch_ratio": self.pitch_ratio}, f)
             self.templates[color] = self._prepare_template(img64)
+            self.best_scale = None
             self.prev_moves = []
             self.prev_grid_hash = None
 
@@ -102,6 +108,7 @@ class ZeroMistakeServerEngine:
                 if os.path.exists(p):
                     os.remove(p)
             self.templates.clear()
+            self.best_scale = None
             self.prev_moves = []
             self.prev_grid_hash = None
 
@@ -290,8 +297,13 @@ class ZeroMistakeServerEngine:
         std_rad = math.sqrt(-2.0 * math.log(max(r_len, 1e-6)))
         return float(std_rad * 180.0 / (2.0 * math.pi))
 
-    @staticmethod
-    def _cell_hsv_stats(work_hsv: np.ndarray, cx: float, cy: float, pitch_x: float, pitch_y: float) -> Optional[dict]:
+    def _cell_hsv_stats(self, work_hsv: np.ndarray, cx: float, cy: float, pitch_x: float, pitch_y: float) -> Optional[dict]:
+        # Same cell is sampled from classify + grid completion + expansion,
+        # so cache stats for this one analyze() call only.
+        _key = (int(round(cx)), int(round(cy)), int(round(pitch_x)), int(round(pitch_y)))
+        _cached = self._stats_cache.get(_key)
+        if _cached is not None:
+            return _cached
         work_h, work_w = work_hsv.shape[:2]
         if pitch_x <= 1 or pitch_y <= 1:
             return None
@@ -375,7 +387,7 @@ class ZeroMistakeServerEngine:
         ring_brown_ratio = float(np.mean(brown_ring)) if ring_s.size else 0.0
         ring_ratio = float(np.mean(white_ring | brown_ring)) if ring_s.size else 0.0
         _ = ring_total
-        return {
+        _result = {
             "c40_h": c40_h, "c40_s": c40_s, "c40_v": c40_v,
             "c30_h": c30_h, "c30_s": c30_s, "c30_v": c30_v,
             "hue_std": hue_std,
@@ -389,6 +401,8 @@ class ZeroMistakeServerEngine:
             "board_bg_ratio": board_bg_ratio,
             "brown_ratio": brown_ratio,
         }
+        self._stats_cache[_key] = _result
+        return _result
 
     def _classify_cell(self, work_hsv: np.ndarray, cx: float, cy: float, pitch_x: float, pitch_y: float, current_color: int) -> Tuple[int, bool, Optional[int]]:
         stats = self._cell_hsv_stats(work_hsv, cx, cy, pitch_x, pitch_y)
@@ -447,8 +461,39 @@ class ZeroMistakeServerEngine:
             result["mad"] = round(float(mad), 2)
         return result
 
+
+    def _coarse_scale_search(self, templates, half_gray, base_pitch_work, half_w, half_h, scales):
+        """Try the given template scales on the half-res image.
+
+        Returns (best_scale, best_score, hits). Each scale costs one
+        matchTemplate per template, so callers should pass a single
+        cached scale when possible.
+        """
+        best_scale = 1.0
+        best_scale_score = -1.0
+        best_coarse_hits = 0
+        for s in scales:
+            in_sz_h = max(10, int(round(base_pitch_work * s * 0.5 * (40.0 / 64.0))))
+            if in_sz_h >= min(half_w, half_h) - 4:
+                continue
+            sc_score = 0.0
+            hits = 0
+            min_d = max(6, int(round(in_sz_h * 1.1)))
+            for c, tpl in templates.items():
+                t_g = cv2.resize(tpl["gray64"][12:52, 12:52], (in_sz_h, in_sz_h), interpolation=cv2.INTER_AREA)
+                res = cv2.matchTemplate(half_gray, t_g, cv2.TM_CCOEFF_NORMED)
+                peaks = self._nms_peaks(res, 0.70, min_d)
+                hits += len(peaks)
+                sc_score += sum(v - 0.65 for _, _, v in peaks)
+            if sc_score > best_scale_score:
+                best_scale_score = sc_score
+                best_scale = s
+                best_coarse_hits = hits
+        return best_scale, best_scale_score, best_coarse_hits
+
     def analyze(self, img_bytes: bytes, screen_w: int, screen_h: int, roi_top: int) -> dict:
         t0 = time.time()
+        self._stats_cache = {}
         arr = np.frombuffer(img_bytes, np.uint8)
         work_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if work_bgr is None:
@@ -492,27 +537,24 @@ class ZeroMistakeServerEngine:
         half_gray = cv2.resize(work_gray, (half_w, half_h), interpolation=cv2.INTER_AREA)
         base_pitch_work = max(24.0, pitch_ratio * work_w)
 
-        best_scale = 1.0
-        best_scale_score = -1.0
-        best_coarse_hits = 0
-
-        for s in (0.76, 0.84, 0.92, 1.00, 1.10, 1.20, 1.30):
-            in_sz_h = max(10, int(round(base_pitch_work * s * 0.5 * (40.0 / 64.0))))
-            if in_sz_h >= min(half_w, half_h) - 4:
-                continue
-            sc_score = 0.0
-            hits = 0
-            min_d = max(6, int(round(in_sz_h * 1.1)))
-            for c, tpl in templates.items():
-                t_g = cv2.resize(tpl["gray64"][12:52, 12:52], (in_sz_h, in_sz_h), interpolation=cv2.INTER_AREA)
-                res = cv2.matchTemplate(half_gray, t_g, cv2.TM_CCOEFF_NORMED)
-                peaks = self._nms_peaks(res, 0.70, min_d)
-                hits += len(peaks)
-                sc_score += sum(v - 0.65 for _, _, v in peaks)
-            if sc_score > best_scale_score:
-                best_scale_score = sc_score
-                best_scale = s
-                best_coarse_hits = hits
+        # Fast path: reuse the cached scale (4 matchTemplate calls).
+        # Only if it stops finding the board do we redo the full
+        # 7-scale search (28 calls) and refresh the cache.
+        if self.best_scale is not None:
+            best_scale, best_scale_score, best_coarse_hits = self._coarse_scale_search(
+                templates, half_gray, base_pitch_work, half_w, half_h, (self.best_scale,)
+            )
+        else:
+            best_scale, best_scale_score, best_coarse_hits = self._coarse_scale_search(
+                templates, half_gray, base_pitch_work, half_w, half_h,
+                (0.76, 0.84, 0.92, 1.00, 1.10, 1.20, 1.30),
+            )
+        if best_coarse_hits < 6 and self.best_scale is not None:
+            best_scale, best_scale_score, best_coarse_hits = self._coarse_scale_search(
+                templates, half_gray, base_pitch_work, half_w, half_h,
+                (0.76, 0.84, 0.92, 1.00, 1.10, 1.20, 1.30),
+            )
+        self.best_scale = best_scale
 
         if best_coarse_hits < 6:
             self._render_debug(work_bgr, [], [], None, f"NO BOARD hits={best_coarse_hits} | 0x0 gems=0 moves=0 stable=False reason=no_board")
@@ -539,6 +581,9 @@ class ZeroMistakeServerEngine:
                 "ob_norm": [self._norm_vec(ob[:, :, ch]) for ch in range(3)],
             }
 
+        # Full-res matching: the half-res peaks were ~2px off in work
+        # coordinates, which flipped spool -> BLOCKED and mailboxes ->
+        # SPECIAL and lost the blue 5. Accuracy wins over the ~0.9s saved.
         raw_cands = []
         min_d_work = max(10, int(round(cell_w * 0.58)))
         for c, st in scaled_tpls.items():
