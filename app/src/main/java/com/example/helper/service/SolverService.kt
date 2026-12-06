@@ -600,7 +600,12 @@ class SolverService : Service() {
                     bgHandler?.post {
                         try {
                             GemTemplateStore.clearAll(ctx)
-                            if (serverUrl.isNotBlank()) RemoteSolverClient.clearGems(serverUrl)
+                            // 서버 템플릿은 지우지 않는다. 서버에 있는
+                            // 템플릿은 검증된 좋은 것인데, 여기서
+                            // clearGems를 부르면 서버가 템플릿을 잃어
+                            // 보드를 통째로 못 찾게 된다. 로컬만
+                            // 초기화하고, 서버는 젬을 다시 터치해
+                            // 등록할 때만 한 장씩 갱신된다.
                             ZeroMistakeEngine.resetTemporal()
                             mainHandler.post {
                                 selectedGemColor = 1
@@ -727,17 +732,11 @@ class SolverService : Service() {
                     serverUrl = et.text.toString().trim()
                     useRemoteServer = serverUrl.isNotBlank()
                     saveSettings()
-                    if (useRemoteServer) {
-                        bgHandler?.post {
-                            for ((c, tpl) in GemTemplateStore.snapshot()) {
-                                try {
-                                    RemoteSolverClient.uploadGem(serverUrl, c, GemTemplateStore.pitchRatio, tpl.pngBytes)
-                                } finally {
-                                    tpl.release()
-                                }
-                            }
-                        }
-                    }
+                    // 저장된 템플릿을 서버에 올리지 않는다. 앱에
+                    // 저장된 예전 사진은 중심이 어긋나 있을 수 있고,
+                    // 그걸 올리면 서버의 좋은 템플릿을 덮어 보드를
+                    // 못 찾게 된다. 서버 템플릿은 젬을 터치해 등록할
+                    // 때만 한 장씩 갱신된다.
                     hideServerDialog()
                     refreshControlUI()
                 }
