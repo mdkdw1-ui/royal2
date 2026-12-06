@@ -9,11 +9,11 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, UploadFile
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 cv2.setNumThreads(1)  # measured: 2 threads made matchTemplate slower on this box (60ms -> 132ms/call)
 
-VERSION = "2.3"
+VERSION = "2.5"
 
 app = FastAPI(title="Royal2 Zero-Mistake Vision Server v2")
 
@@ -91,6 +91,31 @@ class ZeroMistakeServerEngine:
         if img is None:
             raise ValueError("Invalid image")
         img64 = cv2.resize(img, (64, 64), interpolation=cv2.INTER_AREA)
+        # Guard: refuse an upload whose centre is not the claimed gem
+        # colour (tapped a special, a box or another gem). A bad upload
+        # would overwrite a good template and the board would stop being
+        # found at all, so the old template is kept instead.
+        # NOTE: do NOT re-centre by colour centroid here -- a gem's
+        # coloured mass is bottom-heavy (centroid y~36-40, not 32), so
+        # shifting by it moves each colour by a different amount and
+        # breaks the grid phase (11x9 became 11x10/11x11 with phantom
+        # columns and false moves).
+        hsv = cv2.cvtColor(img64, cv2.COLOR_BGR2HSV)
+        h = hsv[:, :, 0].astype(np.int32)
+        sat = hsv[:, :, 1].astype(np.int32)
+        val = hsv[:, :, 2].astype(np.int32)
+        if color == 1:
+            mask = (((h <= 10) | (h >= 170)) & (sat > 90) & (val > 70))
+        elif color == 2:
+            mask = ((h >= 18) & (h <= 35) & (sat > 90) & (val > 70))
+        elif color == 3:
+            mask = ((h >= 35) & (h <= 90) & (sat > 80) & (val > 60))
+        elif color == 4:
+            mask = ((h >= 85) & (h <= 130) & (sat > 90) & (val > 70))
+        else:
+            mask = ((h >= 130) & (h <= 170) & (sat > 70) & (val > 60))
+        if float(mask[20:44, 20:44].mean()) < 0.40:
+            raise ValueError("template centre is not the claimed gem colour")
         with self.lock:
             cv2.imwrite(os.path.join(DATA_DIR, f"gem_{color}.png"), img64)
             self.pitch_ratio = pitch_ratio
@@ -784,9 +809,15 @@ class ZeroMistakeServerEngine:
                                 )
                                 if _corr > best_tpl_corr:
                                     best_tpl_corr = _corr
-                        if best_tpl_corr < 0.50:
+                        if best_tpl_corr < 0.40:
                             # Not a gem shape. Occupied by a gimmick ->
                             # BLOCKED, empty background -> HOLE.
+                            # (0.50 rejected a real leaf on a purple board:
+                            # its full-patch correlation is 0.49 because
+                            # the board background differs from the
+                            # template's and a propeller blade covers its
+                            # edge. TNT/pot/propeller/door are <= 0.09,
+                            # so 0.40 still rejects them.)
                             _stats2 = self._cell_hsv_stats(work_hsv, cx, cy, pitch_x, pitch_y)
                             if _stats2 is not None and (_stats2["board_bg_ratio"] > 0.55 or (_stats2["c40_v"] < 55 and _stats2["c40_s"] < 50)):
                                 color_grid[r, c] = -1
@@ -826,8 +857,14 @@ class ZeroMistakeServerEngine:
                 break
             _codes, _movs = [], []
             for _r in range(rows):
-                _code, _mov, _ = self._classify_cell(work_hsv, origin_x - pitch_x, origin_y + _r * pitch_y, pitch_x, pitch_y, -1)
-                _st = self._cell_hsv_stats(work_hsv, origin_x - pitch_x, origin_y + _r * pitch_y, pitch_x, pitch_y)
+                _px = origin_x - pitch_x
+                _py = origin_y + _r * pitch_y
+                if not (0 <= _px < work_w and 0 <= _py < work_h):
+                    _codes.append(-1)
+                    _movs.append(False)
+                    continue
+                _code, _mov, _ = self._classify_cell(work_hsv, _px, _py, pitch_x, pitch_y, -1)
+                _st = self._cell_hsv_stats(work_hsv, _px, _py, pitch_x, pitch_y)
                 _bg = float(_st["board_bg_ratio"]) if _st else 0.0
                 # Board cells have light-blue board background in their
                 # corners. UI above the board and the brown floor below
@@ -845,8 +882,14 @@ class ZeroMistakeServerEngine:
                 break
             _codes, _movs = [], []
             for _r in range(rows):
-                _code, _mov, _ = self._classify_cell(work_hsv, origin_x + cols * pitch_x, origin_y + _r * pitch_y, pitch_x, pitch_y, -1)
-                _st = self._cell_hsv_stats(work_hsv, origin_x + cols * pitch_x, origin_y + _r * pitch_y, pitch_x, pitch_y)
+                _px = origin_x + cols * pitch_x
+                _py = origin_y + _r * pitch_y
+                if not (0 <= _px < work_w and 0 <= _py < work_h):
+                    _codes.append(-1)
+                    _movs.append(False)
+                    continue
+                _code, _mov, _ = self._classify_cell(work_hsv, _px, _py, pitch_x, pitch_y, -1)
+                _st = self._cell_hsv_stats(work_hsv, _px, _py, pitch_x, pitch_y)
                 _bg = float(_st["board_bg_ratio"]) if _st else 0.0
                 _codes.append(int(_code) if _bg > 0.02 else -1)
                 _movs.append(bool(_mov and _code in (1, 2, 3, 4, 5) and _bg > 0.02))
@@ -860,8 +903,14 @@ class ZeroMistakeServerEngine:
                 break
             _codes, _movs = [], []
             for _c in range(cols):
-                _code, _mov, _ = self._classify_cell(work_hsv, origin_x + _c * pitch_x, origin_y - pitch_y, pitch_x, pitch_y, -1)
-                _st = self._cell_hsv_stats(work_hsv, origin_x + _c * pitch_x, origin_y - pitch_y, pitch_x, pitch_y)
+                _px = origin_x + _c * pitch_x
+                _py = origin_y - pitch_y
+                if not (0 <= _px < work_w and 0 <= _py < work_h):
+                    _codes.append(-1)
+                    _movs.append(False)
+                    continue
+                _code, _mov, _ = self._classify_cell(work_hsv, _px, _py, pitch_x, pitch_y, -1)
+                _st = self._cell_hsv_stats(work_hsv, _px, _py, pitch_x, pitch_y)
                 _bg = float(_st["board_bg_ratio"]) if _st else 0.0
                 _codes.append(int(_code) if _bg > 0.02 else -1)
                 _movs.append(bool(_mov and _code in (1, 2, 3, 4, 5) and _bg > 0.02))
@@ -876,8 +925,14 @@ class ZeroMistakeServerEngine:
                 break
             _codes, _movs = [], []
             for _c in range(cols):
-                _code, _mov, _ = self._classify_cell(work_hsv, origin_x + _c * pitch_x, origin_y + rows * pitch_y, pitch_x, pitch_y, -1)
-                _st = self._cell_hsv_stats(work_hsv, origin_x + _c * pitch_x, origin_y + rows * pitch_y, pitch_x, pitch_y)
+                _px = origin_x + _c * pitch_x
+                _py = origin_y + rows * pitch_y
+                if not (0 <= _px < work_w and 0 <= _py < work_h):
+                    _codes.append(-1)
+                    _movs.append(False)
+                    continue
+                _code, _mov, _ = self._classify_cell(work_hsv, _px, _py, pitch_x, pitch_y, -1)
+                _st = self._cell_hsv_stats(work_hsv, _px, _py, pitch_x, pitch_y)
                 _bg = float(_st["board_bg_ratio"]) if _st else 0.0
                 _codes.append(int(_code) if _bg > 0.02 else -1)
                 _movs.append(bool(_mov and _code in (1, 2, 3, 4, 5) and _bg > 0.02))
@@ -1115,7 +1170,10 @@ async def upload_gem(
     file: UploadFile = File(...),
 ):
     data = await file.read()
-    engine.save_template(color, data, pitch_ratio)
+    try:
+        engine.save_template(color, data, pitch_ratio)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(e)})
     return {"ok": True, "registered": sorted(list(engine.templates.keys()))}
 
 
