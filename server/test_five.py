@@ -174,6 +174,117 @@ def test_special_swap():
     print("PASS special swap:", moves[0])
     return True
 
+def find_setups(grid, movable):
+    """서버의 예상(setup) 탐색과 동일한 로직. 직접 5매치가 없는 교환 중
+    OOXOO를 만들고, 교환 후 3매치가 없어 보드가 그대로 남는 경우만 반환한다.
+    반환: (setup 교환 쌍, 라인 셀, 색, 구멍 셀, 채울 이웃 셀) 튜플 리스트."""
+    rows, cols = grid.shape
+    sim = grid.copy()
+    setups = []
+    for r in range(rows):
+        for c in range(cols):
+            c1 = int(sim[r, c])
+            if c1 < 0:
+                continue
+            special1 = (c1 == 0)
+            if not special1 and not movable[r, c]:
+                continue
+            for dr, dc in ((0, 1), (1, 0)):
+                nr, nc = r + dr, c + dc
+                if nr >= rows or nc >= cols:
+                    continue
+                c2 = int(sim[nr, nc])
+                if c2 < 0:
+                    continue
+                special2 = (c2 == 0)
+                if not special2 and not movable[nr, nc]:
+                    continue
+                if c1 == c2 or (special1 and special2):
+                    continue
+                sim[r, c], sim[nr, nc] = c2, c1
+                direct = False
+                if not special2 and eng._five_line(sim, r, c):
+                    direct = True
+                if not special1 and eng._five_line(sim, nr, nc):
+                    direct = True
+                if not direct:
+                    wins = eng._setup_windows(sim, movable, r, c) + eng._setup_windows(sim, movable, nr, nc)
+                    if wins and not eng._has_existing_match3(sim):
+                        seen = set()
+                        for w in wins:
+                            key = (tuple(w["line"]), w["hole"], w["fill"])
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            setups.append(((r, c), (nr, nc), w["line"], w["color"], w["hole"], w["fill"]))
+                sim[r, c], sim[nr, nc] = c1, c2
+    return setups
+
+def test_setup_middle_hole():
+    # 3행: 1,1,2,1,3 / (4,4)=1을 (3,4)와 교환하면 3행이 1,1,2,1,1 (OOXOO)이 된다.
+    # 구멍 (3,2)=2는 아래 (4,2)=1과 교환해 다음 수에 5를 만든다.
+    g = np.array([
+        [1, 2, 3, 4, 5, 1],
+        [2, 3, 4, 5, 1, 2],
+        [3, 4, 5, 1, 2, 3],
+        [1, 1, 2, 1, 3, 4],
+        [4, 5, 1, 2, 1, 5],
+        [5, 1, 2, 3, 4, 5],
+    ], dtype=np.int32)
+    movable = np.ones(g.shape, dtype=bool)
+    assert not find_moves(g, movable), "이 보드에는 직접 5매치가 없어야 합니다"
+    setups = find_setups(g, movable)
+    assert setups, "OOXOO 예상 수를 찾지 못했습니다"
+    expected_line = {(3, 0), (3, 1), (3, 2), (3, 3), (3, 4)}
+    assert any(set(s[2]) == expected_line and s[3] == 1 and s[4] == (3, 2) and s[5] == (4, 2) for s in setups), f"예상 라인 없음: {setups}"
+    assert any(set(s[0:2]) == {(3, 4), (4, 4)} for s in setups), f"예상 교환 쌍 없음: {setups}"
+    print("PASS setup middle hole:", setups[0])
+    return True
+
+def test_setup_windows_direct():
+    # 이미 OOXOO인 3행에서 _setup_windows가 구멍과 채울 이웃을 찾는지 직접 확인한다.
+    g = np.array([
+        [1, 2, 3, 4, 5, 1],
+        [2, 3, 4, 5, 1, 2],
+        [3, 4, 5, 1, 2, 3],
+        [1, 1, 2, 1, 1, 4],
+        [4, 5, 1, 2, 1, 5],
+        [5, 1, 2, 3, 4, 5],
+    ], dtype=np.int32)
+    movable = np.ones(g.shape, dtype=bool)
+    wins = eng._setup_windows(g, movable, 3, 2)
+    assert wins, "_setup_windows가 OOXOO를 찾지 못했습니다"
+    w = wins[0]
+    assert w["color"] == 1 and w["hole"] == (3, 2) and w["fill"] == (4, 2), f"예상과 다름: {w}"
+    assert set(w["line"]) == {(3, 0), (3, 1), (3, 2), (3, 3), (3, 4)}, f"라인 다름: {w}"
+    print("PASS setup_windows direct:", w)
+    return True
+
+def test_setup_end_hole_rejected():
+    # (3,3)=3과 (2,3)=1을 교환하면 3행이 2,1,1,1,1 (끝 구멍)이 된다.
+    # _setup_windows는 끝 구멍을 찾지만, 4연속이 3매치 가드에 걸려
+    # 최종 setup으로는 보고되지 않아야 한다 (게임이 4연속을 지워버리기 때문).
+    g = np.array([
+        [1, 2, 3, 4, 5, 1],
+        [2, 3, 4, 5, 1, 2],
+        [1, 4, 5, 1, 2, 3],
+        [2, 1, 1, 3, 1, 4],
+        [4, 5, 1, 2, 1, 5],
+        [5, 1, 2, 3, 4, 5],
+    ], dtype=np.int32)
+    movable = np.ones(g.shape, dtype=bool)
+    assert not find_moves(g, movable), "이 보드에는 직접 5매치가 없어야 합니다"
+    sim = g.copy()
+    sim[3, 3], sim[2, 3] = sim[2, 3], sim[3, 3]
+    wins = eng._setup_windows(sim, movable, 3, 0)
+    assert any(w["color"] == 1 and w["hole"] == (3, 0) and w["fill"] == (2, 0) for w in wins), f"헬퍼가 끝 구멍을 못 찾음: {wins}"
+    assert eng._has_existing_match3(sim) is True
+    setups = find_setups(g, movable)
+    end_line = {(3, 0), (3, 1), (3, 2), (3, 3), (3, 4)}
+    assert not any(set(s[2]) == end_line for s in setups), f"끝 구멍 setup이 잘못 보고됨: {setups}"
+    print("PASS setup end hole rejected; setups found:", setups)
+    return True
+
 if __name__ == "__main__":
     test_horizontal_five()
     test_vertical_five()
@@ -183,4 +294,7 @@ if __name__ == "__main__":
     test_existing_match3_not_deleted()
     test_irregular_7x9()
     test_special_swap()
+    test_setup_middle_hole()
+    test_setup_windows_direct()
+    test_setup_end_hole_rejected()
     print("ALL TESTS PASSED")
