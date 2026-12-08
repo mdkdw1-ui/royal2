@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -408,6 +409,24 @@ class SolverService : Service() {
         private val arrowHeadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#00FF88"); style = Paint.Style.FILL
         }
+        private val setupArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FFB300"); style = Paint.Style.STROKE
+            strokeWidth = 10f; strokeCap = Paint.Cap.ROUND
+        }
+        private val setupArrowHeadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FFB300"); style = Paint.Style.FILL
+        }
+        private val setupTargetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#DDFF8F00"); style = Paint.Style.FILL
+        }
+        private val setupHolePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FFB300"); style = Paint.Style.STROKE; strokeWidth = 5f
+        }
+        private val setupNextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#FFB300"); style = Paint.Style.STROKE
+            strokeWidth = 5f; strokeCap = Paint.Cap.ROUND
+            pathEffect = DashPathEffect(floatArrayOf(14f, 10f), 0f)
+        }
         private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK; textSize = 32f; textAlign = Paint.Align.CENTER; isFakeBoldText = true
         }
@@ -459,6 +478,38 @@ class SolverService : Service() {
                 canvas.drawCircle(m.targetX, m.targetY, 38f, targetPaint)
                 canvas.drawCircle(m.targetX, m.targetY, 38f, circleBorder)
                 canvas.drawText("5", m.targetX, m.targetY + 11f, labelPaint)
+            }
+
+            // 직접 5매치가 없을 때만 예상(setup) 수를 주황색으로 표시한다.
+            // 실선 화살표가 지금 둘 교환, 점선 화살표가 다음 수에 구멍을 채울 교환이다.
+            if (r.moves.isEmpty()) {
+                for (m in r.setupMoves) {
+                    for (pt in m.lineCoords) {
+                        canvas.drawRect(pt.x - halfW, pt.y - halfH, pt.x + halfW, pt.y + halfH, lineBgPaint)
+                    }
+                    canvas.drawCircle(m.sourceX, m.sourceY, 34f, sourcePaint)
+                    canvas.drawCircle(m.sourceX, m.sourceY, 34f, circleBorder)
+                    canvas.drawText("O", m.sourceX, m.sourceY + 11f, labelPaint)
+
+                    canvas.drawLine(m.sourceX, m.sourceY, m.targetX, m.targetY, setupArrowPaint)
+                    val ang = atan2((m.targetY - m.sourceY).toDouble(), (m.targetX - m.sourceX).toDouble())
+                    val aLen = 28f
+                    val aAng = Math.PI / 6
+                    val head = Path().apply {
+                        moveTo(m.targetX, m.targetY)
+                        lineTo((m.targetX - aLen * cos(ang - aAng)).toFloat(), (m.targetY - aLen * sin(ang - aAng)).toFloat())
+                        lineTo((m.targetX - aLen * cos(ang + aAng)).toFloat(), (m.targetY - aLen * sin(ang + aAng)).toFloat())
+                        close()
+                    }
+                    canvas.drawPath(head, setupArrowHeadPaint)
+
+                    canvas.drawCircle(m.targetX, m.targetY, 38f, setupTargetPaint)
+                    canvas.drawCircle(m.targetX, m.targetY, 38f, circleBorder)
+                    canvas.drawText("4", m.targetX, m.targetY + 11f, labelPaint)
+
+                    canvas.drawCircle(m.holeX, m.holeY, 20f, setupHolePaint)
+                    canvas.drawLine(m.fillX, m.fillY, m.holeX, m.holeY, setupNextPaint)
+                }
             }
         }
 
@@ -637,10 +688,10 @@ class SolverService : Service() {
 
         val modeTxt = if (useRemoteServer) "OCI" else "로컬"
         val boardTxt = if (lastResult.rows > 0) "${lastResult.rows}x${lastResult.cols}" else "대기"
-        val moveTxt = if (lastResult.moving) "이동중" else "5매치:${lastResult.moves.size}"
+        val moveTxt = if (lastResult.moving) "이동중" else if (lastResult.moves.isNotEmpty()) "5매치:${lastResult.moves.size}" else if (lastResult.setupMoves.isNotEmpty()) "예상 5매치:${lastResult.setupMoves.size}" else "5매치:0"
         TextView(ctx).apply {
             text = "$modeTxt | $boardTxt | 💎${GemTemplateStore.baseCount()}/4 | $moveTxt"
-            setTextColor(if (lastResult.moves.isNotEmpty()) Color.YELLOW else Color.parseColor("#A5D6A7"))
+            setTextColor(if (lastResult.moves.isNotEmpty()) Color.YELLOW else if (lastResult.setupMoves.isNotEmpty()) Color.parseColor("#FFB300") else Color.parseColor("#A5D6A7"))
             textSize = 10f
             setPadding(2, 0, 2, 4)
         }.also { view.addView(it) }
