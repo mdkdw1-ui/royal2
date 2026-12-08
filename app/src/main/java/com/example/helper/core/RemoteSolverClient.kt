@@ -152,7 +152,38 @@ object RemoteSolverClient {
                 )
             }
         }
-        return EngineResult(moving, rows, cols, cellW, cellH, gems, moves)
+
+        val setupArr = json.optJSONArray("setup_moves")
+        val setupMoves = mutableListOf<FiveMatchMove>()
+        if (setupArr != null) {
+            for (i in 0 until setupArr.length()) {
+                val m = setupArr.getJSONObject(i)
+                val lineJson = m.optJSONArray("lineCoords")
+                val linePts = mutableListOf<PointF>()
+                if (lineJson != null) {
+                    for (j in 0 until lineJson.length()) {
+                        val pt = lineJson.getJSONArray(j)
+                        linePts.add(PointF(pt.getDouble(0).toFloat(), pt.getDouble(1).toFloat()))
+                    }
+                }
+                setupMoves.add(
+                    FiveMatchMove(
+                        targetX = m.getDouble("targetX").toFloat(),
+                        targetY = m.getDouble("targetY").toFloat(),
+                        sourceX = m.getDouble("sourceX").toFloat(),
+                        sourceY = m.getDouble("sourceY").toFloat(),
+                        color = m.getInt("color"),
+                        lineCoords = linePts,
+                        setup = true,
+                        holeX = m.optDouble("holeX", 0.0).toFloat(),
+                        holeY = m.optDouble("holeY", 0.0).toFloat(),
+                        fillX = m.optDouble("fillX", 0.0).toFloat(),
+                        fillY = m.optDouble("fillY", 0.0).toFloat()
+                    )
+                )
+            }
+        }
+        return EngineResult(moving, rows, cols, cellW, cellH, gems, moves, setupMoves = setupMoves)
     }
 
     private fun writeField(out: DataOutputStream, boundary: String, name: String, value: String) {
