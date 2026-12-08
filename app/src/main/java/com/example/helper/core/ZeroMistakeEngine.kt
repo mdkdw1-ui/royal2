@@ -31,7 +31,12 @@ data class FiveMatchMove(
     val sourceX: Float,
     val sourceY: Float,
     val color: Int,
-    val lineCoords: List<PointF>
+    val lineCoords: List<PointF>,
+    val setup: Boolean = false,
+    val holeX: Float = 0f,
+    val holeY: Float = 0f,
+    val fillX: Float = 0f,
+    val fillY: Float = 0f
 )
 
 data class EngineResult(
@@ -44,7 +49,8 @@ data class EngineResult(
     val moves: List<FiveMatchMove>,
     val grid: Array<IntArray> = emptyArray(),
     val stable: Boolean = false,
-    val reason: String = "ok"
+    val reason: String = "ok",
+    val setupMoves: List<FiveMatchMove> = emptyList()
 )
 
 object ZeroMistakeEngine {
