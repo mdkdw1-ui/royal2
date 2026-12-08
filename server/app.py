@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 cv2.setNumThreads(1)  # measured: 2 threads made matchTemplate slower on this box (60ms -> 132ms/call)
 
-VERSION = "2.5"
+VERSION = "2.7"
 
 app = FastAPI(title="Royal2 Zero-Mistake Vision Server v2")
 
@@ -54,7 +54,15 @@ class ZeroMistakeServerEngine:
         # Cached coarse template scale: pitch is fixed per phone, so the
         # 7-scale search (28 matchTemplate calls, ~70% of analyze time)
         # only needs to run once. Reused while it still finds the board.
+        # v2.6: the cache could be poisoned by a mid-animation frame --
+        # a wrong scale (0.76/0.84/1.10) can still pass the >=6 coarse-hit
+        # check and then fail downstream (no_gems) or silently miss a
+        # move (wrong grid, fewer gems), and the cache never recovered.
+        # So the scale is cached only after a grid is built, cleared on
+        # any board failure, and re-validated with a full search every
+        # 8th analyze call.
         self.best_scale: Optional[float] = None
+        self._analyze_count: int = 0
         self._stats_cache: dict = {}
         self.latest_debug_jpg: Optional[bytes] = None
         self.latest_stats: dict = {"status": "waiting"}
@@ -271,6 +279,55 @@ class ZeroMistakeServerEngine:
         return []
 
     @staticmethod
+    def _setup_windows(grid: np.ndarray, movable: np.ndarray, r: int, c: int) -> List[dict]:
+        """Setup (OOXOO) lines through cell (r, c).
+
+        A setup line is 5 consecutive cells with 4 gems of one colour and
+        1 hole, where the hole can be swapped with a perpendicular neighbour
+        of that colour to complete five in a row. The hole must be a movable
+        normal gem or a SPECIAL; the filling neighbour must be a movable
+        normal gem of the line colour. Returns dicts with the colour, the 5
+        line cells, the hole cell and the filling neighbour cell.
+        """
+        rows, cols = grid.shape
+        out: List[dict] = []
+        for dr, dc in ((0, 1), (1, 0)):
+            for k in range(5):
+                sr, sc = r - dr * k, c - dc * k
+                er, ec = sr + dr * 4, sc + dc * 4
+                if sr < 0 or sc < 0 or er >= rows or ec >= cols:
+                    continue
+                cells = [(sr + dr * i, sc + dc * i) for i in range(5)]
+                colors = [int(grid[rr, cc]) for rr, cc in cells]
+                color = None
+                for v in (1, 2, 3, 4, 5):
+                    if colors.count(v) == 4:
+                        color = v
+                        break
+                if color is None:
+                    continue
+                hole_idx = [i for i, v in enumerate(colors) if v != color]
+                if len(hole_idx) != 1:
+                    continue
+                hr, hc = cells[hole_idx[0]]
+                hole_val = colors[hole_idx[0]]
+                if hole_val < 0:
+                    continue
+                if hole_val > 0 and not bool(movable[hr, hc]):
+                    continue
+                for pr, pc in ((hr - dc, hc + dr), (hr + dc, hc - dr)):
+                    if 0 <= pr < rows and 0 <= pc < cols:
+                        if int(grid[pr, pc]) == color and bool(movable[pr, pc]):
+                            out.append({
+                                "color": color,
+                                "line": cells,
+                                "hole": (hr, hc),
+                                "fill": (pr, pc),
+                            })
+                            break
+        return out
+
+    @staticmethod
     def _hsv_color(h: float, s: float, v: float) -> Optional[int]:
         if s < 70 or v < 50:
             return None
@@ -478,7 +535,7 @@ class ZeroMistakeServerEngine:
             "moving": bool(moving),
             "rows": 0, "cols": 0,
             "cellW": 0, "cellH": 0,
-            "gems": [], "moves": [],
+            "gems": [], "moves": [], "setup_moves": [],
             "grid": [], "stable": False, "reason": reason,
             "existing_match3": False,
         }
@@ -565,7 +622,15 @@ class ZeroMistakeServerEngine:
         # Fast path: reuse the cached scale (4 matchTemplate calls).
         # Only if it stops finding the board do we redo the full
         # 7-scale search (28 calls) and refresh the cache.
-        if self.best_scale is not None:
+        # v2.6: a wrong cached scale can pass the >=6 coarse-hit check
+        # yet fail downstream, so (a) the scale is cached only after a
+        # grid is built (see below), never here; (b) a board failure
+        # clears the cache so the next frame does a full search; (c)
+        # every 8th call forces a full search to catch a scale that
+        # silently produces a wrong grid (fewer gems, missed move).
+        self._analyze_count += 1
+        force_full_search = (self._analyze_count % 8 == 0)
+        if self.best_scale is not None and not force_full_search:
             best_scale, best_scale_score, best_coarse_hits = self._coarse_scale_search(
                 templates, half_gray, base_pitch_work, half_w, half_h, (self.best_scale,)
             )
@@ -574,14 +639,14 @@ class ZeroMistakeServerEngine:
                 templates, half_gray, base_pitch_work, half_w, half_h,
                 (0.76, 0.84, 0.92, 1.00, 1.10, 1.20, 1.30),
             )
-        if best_coarse_hits < 6 and self.best_scale is not None:
+        if best_coarse_hits < 6 and self.best_scale is not None and not force_full_search:
             best_scale, best_scale_score, best_coarse_hits = self._coarse_scale_search(
                 templates, half_gray, base_pitch_work, half_w, half_h,
                 (0.76, 0.84, 0.92, 1.00, 1.10, 1.20, 1.30),
             )
-        self.best_scale = best_scale
 
         if best_coarse_hits < 6:
+            self.best_scale = None
             self._render_debug(work_bgr, [], [], None, f"NO BOARD hits={best_coarse_hits} | 0x0 gems=0 moves=0 stable=False reason=no_board")
             return self._empty_result("no_board")
 
@@ -727,6 +792,9 @@ class ZeroMistakeServerEngine:
             verified_gems.append({"cx": cx, "cy": cy, "color": best_c, "movable": movable, "score": best_rgb_corr})
 
         if len(verified_gems) < 8:
+            # v2.6: a poisoned cached scale fails here forever unless the
+            # cache is cleared, so the next frame does a full search.
+            self.best_scale = None
             self._render_debug(work_bgr, verified_gems, rejected_debug, None, f"gems<8 ({len(verified_gems)}) | 0x0 gems={len(verified_gems)} moves=0 stable=False reason=no_gems")
             return self._empty_result("no_gems")
 
@@ -760,8 +828,13 @@ class ZeroMistakeServerEngine:
                 snapped.append(g)
 
         if len(snapped) < 8:
+            # v2.6: same as above -- clear the scale cache on failure.
+            self.best_scale = None
             self._render_debug(work_bgr, verified_gems, rejected_debug, None, "snap<8 | 0x0 gems=0 moves=0 stable=False reason=no_gems")
             return self._empty_result("no_gems")
+
+        # v2.6: the grid exists, so this scale is trustworthy -- cache it.
+        self.best_scale = best_scale
 
         min_r = min(g["r_raw"] for g in snapped)
         max_r = max(g["r_raw"] for g in snapped)
@@ -956,6 +1029,7 @@ class ZeroMistakeServerEngine:
 
         sim = color_grid.copy()
         raw_moves = []
+        raw_setup_moves = []
         for r in range(rows):
             for c in range(cols):
                 c1 = int(sim[r, c])
@@ -1020,6 +1094,52 @@ class ZeroMistakeServerEngine:
                             "lineCells": [(int(lr), int(lc)) for lr, lc in best_line],
                             "lineLength": len(best_line),
                         })
+                    if best_line is None:
+                        # No direct 5: does this swap create an OOXOO setup
+                        # (4 of one colour + 1 hole, completable next move)?
+                        # The board must stay untouched afterwards, so a swap
+                        # that also makes a 3-match is not a usable setup.
+                        # (A hole at the end of the 5-window leaves a 3- or
+                        # 4-run, which the game would clear, so only a
+                        # middle hole survives this check.)
+                        _setups = self._setup_windows(sim, movable_grid, r, c) + self._setup_windows(sim, movable_grid, nr, nc)
+                        if _setups and not self._has_existing_match3(sim):
+                            seen_setup = set()
+                            for _sw in _setups:
+                                _key = (tuple(_sw["line"]), _sw["hole"], _sw["fill"])
+                                if _key in seen_setup:
+                                    continue
+                                seen_setup.add(_key)
+                                _line = _sw["line"]
+                                _color = _sw["color"]
+                                if (r, c) in _line and c2 == _color:
+                                    _t, _s = (r, c), (nr, nc)
+                                elif (nr, nc) in _line and c1 == _color:
+                                    _t, _s = (nr, nc), (r, c)
+                                else:
+                                    _t, _s = (r, c), (nr, nc)
+                                tr, tc = _t
+                                sr, sc = _s
+                                tx, ty = cell_to_screen(tr, tc)
+                                sx, sy = cell_to_screen(sr, sc)
+                                hr, hc = _sw["hole"]
+                                fr, fc = _sw["fill"]
+                                hx, hy = cell_to_screen(hr, hc)
+                                fx, fy = cell_to_screen(fr, fc)
+                                raw_setup_moves.append({
+                                    "targetRow": tr, "targetCol": tc,
+                                    "sourceRow": sr, "sourceCol": sc,
+                                    "targetX": tx, "targetY": ty,
+                                    "sourceX": sx, "sourceY": sy,
+                                    "color": _color,
+                                    "lineCoords": [cell_to_screen(lr, lc) for lr, lc in _line],
+                                    "lineCells": [(int(lr), int(lc)) for lr, lc in _line],
+                                    "lineLength": 5,
+                                    "holeRow": hr, "holeCol": hc,
+                                    "fillRow": fr, "fillCol": fc,
+                                    "holeX": hx, "holeY": hy,
+                                    "fillX": fx, "fillY": fy,
+                                })
                     sim[r, c], sim[nr, nc] = c1, c2
 
         uniq_moves = []
@@ -1033,6 +1153,18 @@ class ZeroMistakeServerEngine:
                 uniq_moves.append(m)
 
         uniq_moves.sort(key=lambda m: (-int(m["lineLength"]), m["targetRow"], m["targetCol"], m["sourceRow"], m["sourceCol"]))
+
+        uniq_setup_moves = []
+        seen_setup_keys = set()
+        for m in raw_setup_moves:
+            a = (m["targetRow"], m["targetCol"])
+            b = (m["sourceRow"], m["sourceCol"])
+            k = (a, b) if a <= b else (b, a)
+            if k not in seen_setup_keys:
+                seen_setup_keys.add(k)
+                uniq_setup_moves.append(m)
+        uniq_setup_moves.sort(key=lambda m: (m["targetRow"], m["targetCol"], m["sourceRow"], m["sourceCol"]))
+        uniq_setup_moves = uniq_setup_moves[:3]
 
         with self.lock:
             self.prev_moves = uniq_moves
@@ -1050,7 +1182,7 @@ class ZeroMistakeServerEngine:
                 gems_out.append({"x": cx / scale, "y": roi_top + cy / scale, "color": code, "movable": bool(movable_grid[r, c])})
                 render_gems.append({"cx": cx, "cy": cy, "color": code, "movable": bool(movable_grid[r, c])})
 
-        reason = "ok" if uniq_moves else "no_five"
+        reason = "ok" if uniq_moves else ("setup" if uniq_setup_moves else "no_five")
         grid_info = {
             "rows": rows, "cols": cols,
             "ox": origin_x, "oy": origin_y,
@@ -1059,9 +1191,10 @@ class ZeroMistakeServerEngine:
             "grid": color_grid.tolist(),
             "movable": movable_grid.tolist(),
         }
-        title = f"{rows}x{cols} gems={len(gems_out)} moves={len(uniq_moves)} stable={stable} reason={reason} {elapsed_ms:.0f}ms"
+        title = f"{rows}x{cols} gems={len(gems_out)} moves={len(uniq_moves)} setup={len(uniq_setup_moves)} stable={stable} reason={reason} {elapsed_ms:.0f}ms"
         self._render_debug(
-            work_bgr, render_gems, rejected_debug, grid_info, title, uniq_moves
+            work_bgr, render_gems, rejected_debug, grid_info, title, uniq_moves,
+            setup_moves=uniq_setup_moves,
         )
         return {
             "moving": False,
@@ -1082,6 +1215,23 @@ class ZeroMistakeServerEngine:
                 }
                 for m in uniq_moves
             ],
+            "setup_moves": [
+                {
+                    "targetX": m["targetX"], "targetY": m["targetY"],
+                    "sourceX": m["sourceX"], "sourceY": m["sourceY"],
+                    "color": m["color"],
+                    "lineCoords": m["lineCoords"],
+                    "lineCells": m["lineCells"],
+                    "lineLength": m["lineLength"],
+                    "targetRow": m["targetRow"], "targetCol": m["targetCol"],
+                    "sourceRow": m["sourceRow"], "sourceCol": m["sourceCol"],
+                    "holeRow": m["holeRow"], "holeCol": m["holeCol"],
+                    "fillRow": m["fillRow"], "fillCol": m["fillCol"],
+                    "holeX": m["holeX"], "holeY": m["holeY"],
+                    "fillX": m["fillX"], "fillY": m["fillY"],
+                }
+                for m in uniq_setup_moves
+            ],
             "grid": color_grid.tolist(),
             "stable": bool(stable),
             "reason": reason,
@@ -1091,7 +1241,8 @@ class ZeroMistakeServerEngine:
 
     def _render_debug(
         self, work_bgr: np.ndarray, gems: list, rejected: list,
-        grid_info: Optional[dict], title: str, moves: Optional[list] = None
+        grid_info: Optional[dict], title: str, moves: Optional[list] = None,
+        setup_moves: Optional[list] = None,
     ):
         vis = work_bgr.copy()
         if grid_info is not None:
@@ -1145,6 +1296,21 @@ class ZeroMistakeServerEngine:
                     plx, ply = int(lx * sc), int((ly - rt) * sc)
                     cv2.circle(vis, (plx, ply), 14, (0, 215, 255), 2)
                 cv2.arrowedLine(vis, (sx, sy), (tx, ty), (0, 255, 130), 4, tipLength=0.35)
+
+        if setup_moves and grid_info is not None:
+            sc = grid_info["scale"]
+            rt = grid_info["roi_top"]
+            for m in setup_moves:
+                sx, sy = int(m["sourceX"] * sc), int((m["sourceY"] - rt) * sc)
+                tx, ty = int(m["targetX"] * sc), int((m["targetY"] - rt) * sc)
+                for lx, ly in m["lineCoords"]:
+                    plx, ply = int(lx * sc), int((ly - rt) * sc)
+                    cv2.circle(vis, (plx, ply), 14, (0, 165, 255), 2)
+                hx, hy = int(m["holeX"] * sc), int((m["holeY"] - rt) * sc)
+                cv2.circle(vis, (hx, hy), 9, (0, 165, 255), 2)
+                fx, fy = int(m["fillX"] * sc), int((m["fillY"] - rt) * sc)
+                cv2.arrowedLine(vis, (fx, fy), (hx, hy), (0, 165, 255), 2, tipLength=0.3)
+                cv2.arrowedLine(vis, (sx, sy), (tx, ty), (0, 165, 255), 3, tipLength=0.35)
 
         cv2.rectangle(vis, (0, 0), (vis.shape[1], 26), (0, 0, 0), -1)
         cv2.putText(vis, title, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 200), 1)
