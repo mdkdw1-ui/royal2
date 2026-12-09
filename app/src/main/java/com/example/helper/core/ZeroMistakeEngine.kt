@@ -1090,6 +1090,16 @@ object ZeroMistakeEngine {
         if (stats.h in 135f..155f && orangeRatio > 0.15f) {
             return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio)
         }
+        // v1.088 장애물 가드 (13장 코퍼스 검증; 진짜 젬은 하나도 안 건드림):
+        // - 로켓/파랑컵: 노랑으로 읽히는데 hue_std가 진짜 노랑(<=3.8)보다 훨씬 높음.
+        // - 원숭이/복숭아타일: 빨강으로 읽히는데 채도가 진짜 빨강(>=203)보다 훨씬 낮음.
+        // - 연파랑컵: 파랑으로 읽히는데 hue가 낮고 어두움(진짜 파랑 v>=247, 컵 v=190).
+        // - 로봇헬멧: 파랑회색, 채도 낮고 hue_std 높음(진짜 파랑 s>=235, hue_std<=4.0).
+        val hc0 = hueToColor(stats.h)
+        if (hc0 == 2 && stats.hueStd > 5f) return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio)
+        if (hc0 == 1 && stats.s < 150f) return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio)
+        if (hc0 == 4 && stats.h < 95f && stats.v < 210f) return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio)
+        if (hc0 == 4 && stats.s < 160f && stats.hueStd > 10f && stats.h < 105f) return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio)
         if (boardBgRatio > 0.55f || brownRatio > 0.5f) {
             return CellSample(HOLE, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio)
         }
