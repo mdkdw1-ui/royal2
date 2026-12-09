@@ -5,3 +5,10 @@ server/templates_db/
 venv/
 .royal2_key
 *.bak
+
+# Keystore / secrets (never commit)
+keystore_base64.txt
+*.keystore
+*.jks
+*.p12
+release.p12

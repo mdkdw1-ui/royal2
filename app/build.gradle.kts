@@ -17,25 +17,31 @@ android {
 
     signingConfigs {
         create("release") {
-            // 🔥 하드코딩 (개인용)
+            // 서명 정보는 저장소에 두지 않고 환경변수로만 주입한다.
+            // KEYSTORE_PATH / KEYSTORE_PASSWORD / KEY_ALIAS 를 설정해야 서명된다.
             val ksPath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/release.keystore"
             val ksFile = file(ksPath)
-            if (ksFile.exists()) {
+            val ksPass = System.getenv("KEYSTORE_PASSWORD") ?: ""
+            if (ksFile.exists() && ksPass.isNotEmpty()) {
                 storeFile = ksFile
-                storePassword = "***REDACTED***"
-                keyAlias = "ooxoo"
-                keyPassword = "***REDACTED***"
+                storePassword = ksPass
+                keyAlias = System.getenv("KEY_ALIAS") ?: "ooxoo"
+                keyPassword = System.getenv("KEY_PASSWORD") ?: ksPass
             }
         }
     }
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("release")
+            if (signingConfigs.getByName("release").storeFile != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            if (signingConfigs.getByName("release").storeFile != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
