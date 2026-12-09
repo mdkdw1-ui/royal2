@@ -958,7 +958,7 @@ object ZeroMistakeEngine {
             h >= 15f && h < 35f -> 2
             h >= 35f && h < 85f -> 3
             h >= 85f && h < 135f -> 4
-            h >= 135f && h < 170f -> 5
+            h >= 135f && h < 155f -> 5
             else -> 0
         }
     }
@@ -1040,6 +1040,8 @@ object ZeroMistakeEngine {
         var ringWhiteBrown = 0
         var cellCount = 0
         var pinkCount = 0
+        var magentaCount = 0
+        var orangeCount = 0
         var boardBgCount = 0
         var brownCount = 0
         for (y in cellY0 until cellY1) {
@@ -1052,6 +1054,10 @@ object ZeroMistakeEngine {
                 cellCount++
                 // 셀 전체 핑크 비율: 열린 조개는 중심 진주가 파랑이라 파랑 젬으로 오판된다.
                 if (hsv[0] in 140f..170f && hsv[1] in 40f..130f && hsv[2] > 150f) pinkCount++
+                // 분홍 타일(평평한 마젠타 타일, 보라 젬이 아님): H 155..170, 고채도.
+                if (hsv[0] in 155f..170f && hsv[1] >= 100f && hsv[2] > 100f) magentaCount++
+                // 주황 화분 테두리(보라 돔이 든 주황 화분): H 8..30, 고채도.
+                if (hsv[0] in 8f..30f && hsv[1] >= 80f && hsv[2] >= 80f) orangeCount++
                 // 연파랑 보드 배경
                 if (hsv[0] in 90f..120f && hsv[1] in 10f..70f && hsv[2] > 170f) boardBgCount++
                 // 보드 밖 갈색 바닥
@@ -1065,6 +1071,8 @@ object ZeroMistakeEngine {
             }
         }
         val pinkRatio = if (cellCount > 0) pinkCount.toFloat() / cellCount.toFloat() else 0f
+        val magentaRatio = if (cellCount > 0) magentaCount.toFloat() / cellCount.toFloat() else 0f
+        val orangeRatio = if (cellCount > 0) orangeCount.toFloat() / cellCount.toFloat() else 0f
         val boardBgRatio = if (cellCount > 0) boardBgCount.toFloat() / cellCount.toFloat() else 0f
         val brownRatio = if (cellCount > 0) brownCount.toFloat() / cellCount.toFloat() else 0f
         val ringRatio = if (ringCount > 0) ringWhiteBrown.toFloat() / ringCount.toFloat() else 0f
@@ -1072,6 +1080,14 @@ object ZeroMistakeEngine {
 
         // 분홍 조개: 중심색과 무관하게 BLOCKED. 보드 배경/갈색 바닥은 HOLE.
         if (pinkRatio > 0.10f) {
+            return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio)
+        }
+        // 분홍 타일: 평평한 마젠타 타일, 보라 젬이 아니다. (v1.086)
+        if (magentaRatio > 0.40f) {
+            return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio)
+        }
+        // 보라 화분: 중심은 보라지만 화분 테두리가 주황. 진짜 보라 젬은 주황이 거의 없다. (v1.086)
+        if (stats.h in 135f..155f && orangeRatio > 0.15f) {
             return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio)
         }
         if (boardBgRatio > 0.55f || brownRatio > 0.5f) {
