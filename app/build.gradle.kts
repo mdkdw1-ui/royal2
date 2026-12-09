@@ -11,37 +11,31 @@ android {
         applicationId = "com.example.helper"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1085
-        versionName = "1.085"
+        versionCode = 1086
+        versionName = "1.086"
     }
 
     signingConfigs {
         create("release") {
-            // 서명 정보는 저장소에 두지 않고 환경변수로만 주입한다.
-            // KEYSTORE_PATH / KEYSTORE_PASSWORD / KEY_ALIAS 를 설정해야 서명된다.
+            // 🔥 하드코딩 (개인용)
             val ksPath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/release.keystore"
             val ksFile = file(ksPath)
-            val ksPass = System.getenv("KEYSTORE_PASSWORD") ?: ""
-            if (ksFile.exists() && ksPass.isNotEmpty()) {
+            if (ksFile.exists()) {
                 storeFile = ksFile
-                storePassword = ksPass
-                keyAlias = System.getenv("KEY_ALIAS") ?: "ooxoo"
-                keyPassword = System.getenv("KEY_PASSWORD") ?: ksPass
+                storePassword = "ooxoo123"
+                keyAlias = "ooxoo"
+                keyPassword = "ooxoo123"
             }
         }
     }
 
     buildTypes {
         debug {
-            if (signingConfigs.getByName("release").storeFile != null) {
-                signingConfig = signingConfigs.getByName("release")
-            }
+            signingConfig = signingConfigs.getByName("release")
         }
         release {
             isMinifyEnabled = false
-            if (signingConfigs.getByName("release").storeFile != null) {
-                signingConfig = signingConfigs.getByName("release")
-            }
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
