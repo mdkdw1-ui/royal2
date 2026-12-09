@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 cv2.setNumThreads(1)  # measured: 2 threads made matchTemplate slower on this box (60ms -> 132ms/call)
 
-VERSION = "2.7"
+VERSION = "2.8"
 
 app = FastAPI(title="Royal2 Zero-Mistake Vision Server v2")
 
@@ -339,7 +339,7 @@ class ZeroMistakeServerEngine:
             return 3
         if 85 <= h < 135:
             return 4
-        if 135 <= h < 170:
+        if 135 <= h < 155:
             return 5
         return None
 
@@ -448,6 +448,14 @@ class ZeroMistakeServerEngine:
         # Pink shell (closed shell is pink, open shell shows a blue pearl
         # in the centre): H 140..170, low-mid saturation, bright.
         pink_ratio = float(np.mean((cell_h >= 140) & (cell_h <= 170) & (cell_s >= 40) & (cell_s <= 130) & (cell_v > 150)))
+        # Pink tile (flat magenta tile, NOT a purple gem): H 155..170,
+        # high saturation. A real violet gem is H 135..155, so magenta
+        # must not be read as purple (it made false 5-matches).
+        magenta_ratio = float(np.mean((cell_h >= 155) & (cell_h <= 170) & (cell_s >= 100) & (cell_v > 100)))
+        # Orange pot rim (purple dome in an orange pot): the dome centre
+        # reads violet, but the pot rim is saturated orange. A real
+        # violet gem has almost no orange pixels.
+        orange_ratio = float(np.mean((cell_h >= 8) & (cell_h <= 30) & (cell_s >= 80) & (cell_v >= 80)))
         # Light-blue board background (empty board slot): H 90..120,
         # very low saturation, very bright.
         board_bg_ratio = float(np.mean((cell_h >= 90) & (cell_h <= 120) & (cell_s >= 10) & (cell_s <= 70) & (cell_v > 170)))
@@ -480,6 +488,8 @@ class ZeroMistakeServerEngine:
             "ring_brown_ratio": ring_brown_ratio,
             "ring_ratio": ring_ratio,
             "pink_ratio": pink_ratio,
+            "magenta_ratio": magenta_ratio,
+            "orange_ratio": orange_ratio,
             "board_bg_ratio": board_bg_ratio,
             "brown_ratio": brown_ratio,
         }
@@ -494,6 +504,14 @@ class ZeroMistakeServerEngine:
         # blue gem and a closed shell as purple/HOLE. Pink wins regardless
         # of the centre colour.
         if stats["pink_ratio"] > 0.10:
+            return (-2, False, None)
+        # Pink tile: flat magenta tile, not a purple gem. (v2.8)
+        if stats["magenta_ratio"] > 0.40:
+            return (-2, False, None)
+        # Purple pot: violet dome in an orange pot. The centre reads
+        # violet but the pot rim is saturated orange; a real violet gem
+        # has almost no orange pixels. (v2.8)
+        if 135 <= stats["c40_h"] < 155 and stats["orange_ratio"] > 0.15:
             return (-2, False, None)
         # Empty board slot / brown floor outside the board: not a gem.
         if stats["board_bg_ratio"] > 0.55:
