@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 cv2.setNumThreads(1)  # measured: 2 threads made matchTemplate slower on this box (60ms -> 132ms/call)
 
-VERSION = "2.8"
+VERSION = "2.9"
 
 app = FastAPI(title="Royal2 Zero-Mistake Vision Server v2")
 
@@ -512,6 +512,30 @@ class ZeroMistakeServerEngine:
         # violet but the pot rim is saturated orange; a real violet gem
         # has almost no orange pixels. (v2.8)
         if 135 <= stats["c40_h"] < 155 and stats["orange_ratio"] > 0.15:
+            return (-2, False, None)
+        # v2.9 obstacle guards (verified on 13-shot corpus, 2026-12-10;
+        # every hit below is a visually confirmed non-gem, and no genuine
+        # gem in the corpus trips any of them):
+        # - Rocket row / blue cup: centre reads yellow, but the cell mixes
+        #   a white body with an orange rim, so hue_std is far above a
+        #   real yellow gem (genuine <= 3.8, rockets 5.9-11.0, blue cup 7.0).
+        # - Monkey / peach tile: centre reads red, but saturation is far
+        #   below a real red gem (genuine >= 203; monkeys 77-78, peach
+        #   tiles 120-127).
+        # - Light-blue cup: centre reads blue, but hue sits at the green
+        #   edge and the cell is dim (genuine blue h=107, s>=235,
+        #   bright=1.0; cups h=88, s=120-121, bright=0.15-0.16).
+        # - Robot helmet: blue-grey, low saturation, very mixed hue
+        #   (h=97-99, s=100-102, hue_std 18-20, bright 0.54-0.61;
+        #   genuine blue s>=235, hue_std<=4.0).
+        _pre_color = self._hsv_color(stats["c40_h"], stats["c40_s"], stats["c40_v"])
+        if _pre_color == 2 and stats["hue_std"] > 5:
+            return (-2, False, None)
+        if _pre_color == 1 and stats["c40_s"] < 150:
+            return (-2, False, None)
+        if _pre_color == 4 and stats["c40_h"] < 95 and stats["bright_frac"] < 0.30:
+            return (-2, False, None)
+        if _pre_color == 4 and stats["c40_s"] < 160 and stats["hue_std"] > 10 and stats["c40_h"] < 105:
             return (-2, False, None)
         # Empty board slot / brown floor outside the board: not a gem.
         if stats["board_bg_ratio"] > 0.55:
