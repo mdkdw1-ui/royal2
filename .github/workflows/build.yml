@@ -36,8 +36,18 @@ jobs:
         echo "version=$VER" >> $GITHUB_OUTPUT
         echo "📦 Building version: $VER"
 
+    - name: Restore release keystore
+      run: |
+        echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > release.keystore
+        ls -l release.keystore
+
     - name: Build Debug APK
       run: gradle assembleDebug --no-daemon
+      env:
+        KEYSTORE_PATH: ${{ github.workspace }}/release.keystore
+        KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
 
     - name: Rename APK
       run: |
