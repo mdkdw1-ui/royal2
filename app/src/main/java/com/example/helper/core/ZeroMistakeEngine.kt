@@ -68,6 +68,11 @@ object ZeroMistakeEngine {
     // 7-scale search only needs to run once. Reused while it still
     // finds the board; resetTemporal() (register/clear) clears it.
     private var cachedBestScale: Float? = null
+    // v1.089: a poisoned cached scale can quietly build a wrong grid
+    // (e.g. 11x11 on an 11x9 board) without ever re-searching, the
+    // same failure the server fixed in v2.6. Force a full 7-scale
+    // re-search every 8th analyze so a wrong scale self-corrects.
+    private var analyzeCount = 0
 
     fun resetTemporal() {
         prevWorkGray?.release()
@@ -177,7 +182,11 @@ object ZeroMistakeEngine {
 
             val tmpTpl = Mat()
             val tmpRes = Mat()
-            val scalesToTry = cachedBestScale?.let { floatArrayOf(it) } ?: SCALE_CANDIDATES
+            // v1.089: every 8th analyze, ignore the cached scale and redo
+            // the full 7-scale search, so a poisoned scale self-corrects.
+            analyzeCount += 1
+            val forceFullSearch = (analyzeCount % 8 == 0)
+            val scalesToTry = if (forceFullSearch) SCALE_CANDIDATES else (cachedBestScale?.let { floatArrayOf(it) } ?: SCALE_CANDIDATES)
             try {
                 for (s in scalesToTry) {
                     val inSzH = (basePitchWork * s * 0.5f * (40f / 64f)).roundToInt().coerceAtLeast(10)
@@ -210,11 +219,14 @@ object ZeroMistakeEngine {
                 cachedBestScale = null
                 return analyze(fullBitmap)
             }
-            cachedBestScale = bestScale
 
             if (bestHits < 6) {
+                // v1.089: do not cache a scale that failed to find the board.
+                cachedBestScale = null
                 return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList(), grid = emptyArray(), stable = false, reason = "no_board")
             }
+            // Only cache a scale that actually found the board (v1.089).
+            cachedBestScale = bestScale
 
             val cellW = (basePitchWork * bestScale).roundToInt().coerceIn(24, 96)
             val inSz = (cellW * 40f / 64f).roundToInt().coerceAtLeast(16)
@@ -320,6 +332,9 @@ object ZeroMistakeEngine {
             }
 
             if (verified.size < 8) {
+                // v1.089: grid failed to build -- clear the scale cache
+                // so the next analyze re-searches instead of reusing it.
+                cachedBestScale = null
                 return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList(), grid = emptyArray(), stable = false, reason = "gems_lt_8")
             }
 
@@ -357,6 +372,9 @@ object ZeroMistakeEngine {
             }
 
             if (snapped.size < 8) {
+                // v1.089: grid failed to build -- clear the scale cache
+                // so the next analyze re-searches instead of reusing it.
+                cachedBestScale = null
                 return EngineResult(moving = false, rows = 0, cols = 0, cellW = 0f, cellH = 0f, gems = emptyList(), moves = emptyList(), grid = emptyArray(), stable = false, reason = "snap_lt_8")
             }
 
