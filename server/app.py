@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 cv2.setNumThreads(1)  # measured: 2 threads made matchTemplate slower on this box (60ms -> 132ms/call)
 
-VERSION = "2.9"
+VERSION = "2.10"
 
 app = FastAPI(title="Royal2 Zero-Mistake Vision Server v2")
 
@@ -925,20 +925,45 @@ class ZeroMistakeServerEngine:
                                 if _corr > best_tpl_corr:
                                     best_tpl_corr = _corr
                         if best_tpl_corr < 0.40:
-                            # Not a gem shape. Occupied by a gimmick ->
-                            # BLOCKED, empty background -> HOLE.
-                            # (0.50 rejected a real leaf on a purple board:
-                            # its full-patch correlation is 0.49 because
-                            # the board background differs from the
-                            # template's and a propeller blade covers its
-                            # edge. TNT/pot/propeller/door are <= 0.09,
-                            # so 0.40 still rejects them.)
-                            _stats2 = self._cell_hsv_stats(work_hsv, cx, cy, pitch_x, pitch_y)
-                            if _stats2 is not None and (_stats2["board_bg_ratio"] > 0.55 or (_stats2["c40_v"] < 55 and _stats2["c40_s"] < 50)):
-                                color_grid[r, c] = -1
+                            # v2.10: dimmer blue gems (s=232-239) score
+                            # 0.04-0.15 against the bright-blue template
+                            # (s=247) and would be dropped as BLOCKED,
+                            # hiding real blue 5-matches (two-block and
+                            # vault boards). But their HSV is unmistakably
+                            # a clean blue gem (h=106-107, hue_std<=4,
+                            # s>=220, bright~1.0). Blue-mimicking gimmicks
+                            # fail these stats: robot helmet hue_std 18-20,
+                            # cup s=120, vault dots hue_std 22, TNT
+                            # hue_std 8.6. So trust a confident blue HSV
+                            # even when the template match is low. (A
+                            # position-search fallback was tried and
+                            # reverted: it rescued the blues but broke
+                            # OLD1's blue 5-match with false positives.)
+                            _st = self._cell_hsv_stats(work_hsv, cx, cy, pitch_x, pitch_y)
+                            _confident_blue = (
+                                code == 4 and _st is not None
+                                and _st["hue_std"] <= 4.5
+                                and _st["c40_s"] >= 220
+                                and _st["bright_frac"] >= 0.95
+                            )
+                            if _confident_blue:
+                                color_grid[r, c] = int(code)
+                                movable_grid[r, c] = bool(mov and code in (1, 2, 3, 4, 5))
                             else:
-                                color_grid[r, c] = -2
-                            movable_grid[r, c] = False
+                                # Not a gem shape. Occupied by a gimmick ->
+                                # BLOCKED, empty background -> HOLE.
+                                # (0.50 rejected a real leaf on a purple board:
+                                # its full-patch correlation is 0.49 because
+                                # the board background differs from the
+                                # template's and a propeller blade covers its
+                                # edge. TNT/pot/propeller/door are <= 0.09,
+                                # so 0.40 still rejects them.)
+                                _stats2 = self._cell_hsv_stats(work_hsv, cx, cy, pitch_x, pitch_y)
+                                if _stats2 is not None and (_stats2["board_bg_ratio"] > 0.55 or (_stats2["c40_v"] < 55 and _stats2["c40_s"] < 50)):
+                                    color_grid[r, c] = -1
+                                else:
+                                    color_grid[r, c] = -2
+                                movable_grid[r, c] = False
                         else:
                             color_grid[r, c] = int(code)
                             movable_grid[r, c] = bool(mov and code in (1, 2, 3, 4, 5))
