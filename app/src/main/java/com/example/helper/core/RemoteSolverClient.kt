@@ -81,8 +81,13 @@ object RemoteSolverClient {
         val conn = (URL("$base/analyze").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
-            connectTimeout = 3000
-            readTimeout = 4000
+            // v1.089: /analyze takes ~2-3s on the server; the old 4s read
+            // timeout fired on slow mobile networks and the app fell back
+            // to the local engine, which can report a wrong grid (11x11
+            // on an 11x9 board). Give the server 10s so its (correct)
+            // grid is used whenever the server is reachable.
+            connectTimeout = 5000
+            readTimeout = 10000
             setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
         }
         return try {
