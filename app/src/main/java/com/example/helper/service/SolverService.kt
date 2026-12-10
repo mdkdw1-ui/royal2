@@ -254,7 +254,8 @@ class SolverService : Service() {
         } catch (_: Exception) {
         }
         try {
-            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80)
+            // v1.090: beep volume 80 -> 30 (less than half; was too loud).
+            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 30)
             tone.startTone(ToneGenerator.TONE_PROP_BEEP, 180)
             mainHandler.postDelayed({ try { tone.release() } catch (_: Exception) {} }, 400)
         } catch (_: Exception) {
