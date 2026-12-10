@@ -426,8 +426,26 @@ object ZeroMistakeEngine {
                                 }
                             }
                             if (bestTplCorr < 0.50f) {
-                                colorGrid[r][c] = if (sample.code == HOLE) HOLE else BLOCKED
-                                movableGrid[r][c] = false
+                                // v1.090: dimmer blue gems (s=232-239) score
+                                // 0.04-0.15 against the bright-blue template
+                                // (s=247) and would be dropped as BLOCKED,
+                                // hiding real blue 5-matches. But their HSV
+                                // is unmistakably a clean blue gem (h=106-107,
+                                // hue_std<=4, s>=220, v>=230). Blue-mimicking
+                                // gimmicks fail these stats: robot helmet
+                                // hue_std 18-20, cup s=120, vault dots
+                                // hue_std 22, TNT hue_std 8.6. Trust a
+                                // confident blue HSV even when the template
+                                // match is low. (Server v2.10, same rule.)
+                                val confidentBlue = sample.code == 4 &&
+                                    sample.hueStd <= 4.5f && sample.s >= 220f && sample.v >= 230f
+                                if (confidentBlue) {
+                                    colorGrid[r][c] = sample.code
+                                    movableGrid[r][c] = sample.movable
+                                } else {
+                                    colorGrid[r][c] = if (sample.code == HOLE) HOLE else BLOCKED
+                                    movableGrid[r][c] = false
+                                }
                             } else {
                                 colorGrid[r][c] = sample.code
                                 movableGrid[r][c] = sample.movable
