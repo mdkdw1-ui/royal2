@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.helper"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1089
-        versionName = "1.089"
+        versionCode = 1090
+        versionName = "1.090"
     }
 
     signingConfigs {
