@@ -16,7 +16,9 @@ object RemoteSolverClient {
         val base = serverUrl.trimEnd('/')
         if (base.isEmpty()) return false
         val boundary = "----Royal2Boundary${System.currentTimeMillis()}"
-        val conn = (URL("$base/upload_gem").openConnection() as HttpURLConnection).apply {
+        val conn = try {
+            (URL("$base/upload_gem").openConnection() as HttpURLConnection)
+        } catch (_: Exception) { return false }.apply {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 3000
@@ -42,7 +44,9 @@ object RemoteSolverClient {
     fun clearGems(serverUrl: String): Boolean {
         val base = serverUrl.trimEnd('/')
         if (base.isEmpty()) return false
-        val conn = (URL("$base/clear_gems").openConnection() as HttpURLConnection).apply {
+        val conn = try {
+            (URL("$base/clear_gems").openConnection() as HttpURLConnection)
+        } catch (_: Exception) { return false }.apply {
             requestMethod = "POST"
             connectTimeout = 3000
             readTimeout = 4000
@@ -63,6 +67,7 @@ object RemoteSolverClient {
 
         val fullW = fullBitmap.width
         val fullH = fullBitmap.height
+        if (fullW < 50 || fullH < 100) return null
         val roiTop = (fullH * 0.14f).toInt().coerceIn(0, fullH - 50)
         val roiBot = (fullH * 0.84f).toInt().coerceIn(roiTop + 50, fullH)
         val roiH = roiBot - roiTop
@@ -81,7 +86,9 @@ object RemoteSolverClient {
         }
 
         val boundary = "----Royal2Analyze${System.currentTimeMillis()}"
-        val conn = (URL("$base/analyze").openConnection() as HttpURLConnection).apply {
+        val conn = try {
+            (URL("$base/analyze").openConnection() as HttpURLConnection)
+        } catch (_: Exception) { return null }.apply {
             requestMethod = "POST"
             doOutput = true
             // v1.089: /analyze takes ~2-3s on the server; the old 4s read
@@ -124,13 +131,13 @@ object RemoteSolverClient {
         val gems = mutableListOf<DetectedGem>()
         if (gemsArr != null) {
             for (i in 0 until gemsArr.length()) {
-                val g = gemsArr.getJSONObject(i)
+                val g = gemsArr.optJSONObject(i) ?: continue
                 gems.add(
                     DetectedGem(
-                        x = g.getDouble("x").toFloat(),
-                        y = g.getDouble("y").toFloat(),
-                        color = g.getInt("color"),
-                        movable = g.getBoolean("movable")
+                        x = g.optDouble("x", 0.0).toFloat(),
+                        y = g.optDouble("y", 0.0).toFloat(),
+                        color = g.optInt("color", 0),
+                        movable = g.optBoolean("movable", false)
                     )
                 )
             }
@@ -140,22 +147,22 @@ object RemoteSolverClient {
         val moves = mutableListOf<FiveMatchMove>()
         if (movesArr != null) {
             for (i in 0 until movesArr.length()) {
-                val m = movesArr.getJSONObject(i)
+                val m = movesArr.optJSONObject(i) ?: continue
                 val lineJson = m.optJSONArray("lineCoords")
                 val linePts = mutableListOf<PointF>()
                 if (lineJson != null) {
                     for (j in 0 until lineJson.length()) {
-                        val pt = lineJson.getJSONArray(j)
-                        linePts.add(PointF(pt.getDouble(0).toFloat(), pt.getDouble(1).toFloat()))
+                        val pt = lineJson.optJSONArray(j) ?: continue
+                        linePts.add(PointF(pt.optDouble(0, 0.0).toFloat(), pt.optDouble(1, 0.0).toFloat()))
                     }
                 }
                 moves.add(
                     FiveMatchMove(
-                        targetX = m.getDouble("targetX").toFloat(),
-                        targetY = m.getDouble("targetY").toFloat(),
-                        sourceX = m.getDouble("sourceX").toFloat(),
-                        sourceY = m.getDouble("sourceY").toFloat(),
-                        color = m.getInt("color"),
+                        targetX = m.optDouble("targetX", 0.0).toFloat(),
+                        targetY = m.optDouble("targetY", 0.0).toFloat(),
+                        sourceX = m.optDouble("sourceX", 0.0).toFloat(),
+                        sourceY = m.optDouble("sourceY", 0.0).toFloat(),
+                        color = m.optInt("color", 0),
                         lineCoords = linePts
                     )
                 )
@@ -166,22 +173,22 @@ object RemoteSolverClient {
         val setupMoves = mutableListOf<FiveMatchMove>()
         if (setupArr != null) {
             for (i in 0 until setupArr.length()) {
-                val m = setupArr.getJSONObject(i)
+                val m = setupArr.optJSONObject(i) ?: continue
                 val lineJson = m.optJSONArray("lineCoords")
                 val linePts = mutableListOf<PointF>()
                 if (lineJson != null) {
                     for (j in 0 until lineJson.length()) {
-                        val pt = lineJson.getJSONArray(j)
-                        linePts.add(PointF(pt.getDouble(0).toFloat(), pt.getDouble(1).toFloat()))
+                        val pt = lineJson.optJSONArray(j) ?: continue
+                        linePts.add(PointF(pt.optDouble(0, 0.0).toFloat(), pt.optDouble(1, 0.0).toFloat()))
                     }
                 }
                 setupMoves.add(
                     FiveMatchMove(
-                        targetX = m.getDouble("targetX").toFloat(),
-                        targetY = m.getDouble("targetY").toFloat(),
-                        sourceX = m.getDouble("sourceX").toFloat(),
-                        sourceY = m.getDouble("sourceY").toFloat(),
-                        color = m.getInt("color"),
+                        targetX = m.optDouble("targetX", 0.0).toFloat(),
+                        targetY = m.optDouble("targetY", 0.0).toFloat(),
+                        sourceX = m.optDouble("sourceX", 0.0).toFloat(),
+                        sourceY = m.optDouble("sourceY", 0.0).toFloat(),
+                        color = m.optInt("color", 0),
                         lineCoords = linePts,
                         setup = true,
                         holeX = m.optDouble("holeX", 0.0).toFloat(),

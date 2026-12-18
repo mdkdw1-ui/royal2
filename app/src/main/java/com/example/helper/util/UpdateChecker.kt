@@ -69,9 +69,14 @@ object UpdateChecker {
                 }
 
                 val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                val lastVer = prefs.getString(KEY_LAST_VERSION, "")
 
-                if (lastVer == tagName) {
+                // Compare against the installed version, not a pref:
+                // the pref said "already downloaded" even when the
+                // install was cancelled, and a fresh install of the
+                // latest build re-downloaded the same APK. The old
+                // version.txt/build.gradle mismatch (tag v1.090 vs
+                // installed 1.092) also offered a downgrade.
+                if (compareVersions(tagName.removePrefix("v"), currentVersion) <= 0) {
                     withContext(Dispatchers.Main) {
                         onStatus("✅ 최신 버전 (현재: $currentVersion, 원격: $releaseName)")
                     }
@@ -105,6 +110,12 @@ object UpdateChecker {
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             }
 
+            // A leftover update.apk makes DownloadManager rename the
+            // new download, and the installer then opens the stale file.
+            try {
+                val old = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "updates/update.apk")
+                if (old.exists()) old.delete()
+            } catch (_: Exception) {}
             val downloadId = dm.enqueue(request)
 
             val receiver = object : BroadcastReceiver() {
@@ -113,6 +124,22 @@ object UpdateChecker {
                     if (id != downloadId) return
                     try { context.unregisterReceiver(this) } catch (e: Exception) {}
 
+                    // ACTION_DOWNLOAD_COMPLETE also fires on failure;
+                    // only a successful download may be installed.
+                    var ok = false
+                    try {
+                        val q = DownloadManager.Query().setFilterById(downloadId)
+                        dm.query(q)?.use { cur ->
+                            if (cur.moveToFirst()) {
+                                val idx = cur.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                                ok = idx >= 0 && cur.getInt(idx) == DownloadManager.STATUS_SUCCESSFUL
+                            }
+                        }
+                    } catch (_: Exception) {}
+                    if (!ok) {
+                        onStatus("❌ 다운로드 실패, 다시 시도해 주세요")
+                        return
+                    }
                     prefs.edit().putString(KEY_LAST_VERSION, version).apply()
                     onStatus("✅ 다운로드 완료, 설치 화면 여는 중...")
 
@@ -130,6 +157,16 @@ object UpdateChecker {
         } catch (e: Exception) {
             onStatus("❌ 다운로드 실패: ${e.message}")
         }
+    }
+
+    private fun compareVersions(a: String, b: String): Int {
+        val pa = a.split(".").map { it.filter { ch -> ch.isDigit() }.toIntOrNull() ?: 0 }
+        val pb = b.split(".").map { it.filter { ch -> ch.isDigit() }.toIntOrNull() ?: 0 }
+        for (i in 0 until maxOf(pa.size, pb.size)) {
+            val d = (pa.getOrNull(i) ?: 0) - (pb.getOrNull(i) ?: 0)
+            if (d != 0) return d
+        }
+        return 0
     }
 
     private fun installApk(context: Context, apkFile: File) {

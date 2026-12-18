@@ -27,8 +27,10 @@ object AppLogger {
     fun w(message: String, t: Throwable) = add("W", "$message | ${t.message}")
 
     private fun add(level: String, message: String) {
-        val entry = "[${timeFormat.format(Date())}][$level] $message"
+        // SimpleDateFormat is not thread-safe and log() is called from
+        // both the main and background threads; format inside the lock.
         synchronized(logs) {
+            val entry = "[${timeFormat.format(Date())}][$level] $message"
             if (logs.size >= MAX_LOGS) logs.removeFirst()
             logs.addLast(entry)
         }

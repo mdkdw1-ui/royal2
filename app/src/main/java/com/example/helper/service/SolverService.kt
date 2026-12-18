@@ -95,6 +95,7 @@ class SolverService : Service() {
     // 수가 바뀌거나 사라졌다가 다시 생겼을 때만 알린다.
     private var lastAnnouncedMoveKey: String? = null
     private var scanRunnable: Runnable? = null
+    private var lastControlSignature: String? = null
 
     inner class SolverBinder : Binder() {
         fun getService(): SolverService = this@SolverService
@@ -280,9 +281,14 @@ class SolverService : Service() {
                     ZeroMistakeEngine.analyze(bmp)
                 }
                 lastResult = res
-                val moveKey = res.moves.firstOrNull()?.let {
-                    "${it.color}|${it.targetX}|${it.targetY}|${it.sourceX}|${it.sourceY}"
-                }
+                // Quantise by cell size: raw float coords jitter a
+                // fraction of a pixel every scan, which used to re-beep
+                // for the same move; include every move so a second
+                // move appearing is announced too.
+                val q = if (res.cellW > 1f) res.cellW else 24f
+                val moveKey = res.moves.map {
+                    "${it.color}|${(it.targetX / q).toInt()}|${(it.targetY / q).toInt()}|${(it.sourceX / q).toInt()}|${(it.sourceY / q).toInt()}"
+                }.sorted().joinToString(";").ifEmpty { null }
                 val isNewMove = moveKey != null && moveKey != lastAnnouncedMoveKey
                 if (moveKey == null) lastAnnouncedMoveKey = null
                 if (isNewMove) lastAnnouncedMoveKey = moveKey
@@ -317,9 +323,9 @@ class SolverService : Service() {
             }
             try {
                 val tpl = GemTemplateStore.registerFromTap(applicationContext, bmp, color, tapX, tapY)
-                if (serverUrl.isNotBlank()) {
+                val uploadOk = if (serverUrl.isNotBlank()) {
                     RemoteSolverClient.uploadGem(serverUrl, color, GemTemplateStore.pitchRatio, tpl.pngBytes)
-                }
+                } else true
                 ZeroMistakeEngine.resetTemporal()
                 val preview = ZeroMistakeEngine.analyze(bmp)
                 lastResult = preview
@@ -334,6 +340,9 @@ class SolverService : Service() {
                         Toast.makeText(applicationContext, "🎉 기본 4종 완료! (보라는 선택 후 터치, 완료 누르기)", Toast.LENGTH_LONG).show()
                     } else {
                         Toast.makeText(applicationContext, "✅ ${names[color]} 등록 완료!", Toast.LENGTH_SHORT).show()
+                    }
+                    if (!uploadOk) {
+                        Toast.makeText(applicationContext, "⚠️ 서버 업로드 실패(토큰/주소 확인). 폰에는 등록됨", Toast.LENGTH_LONG).show()
                     }
                     refreshControlUI()
                 }
@@ -599,6 +608,17 @@ class SolverService : Service() {
 
     private fun refreshControlUI() {
         val view = controlView ?: return
+        // Called after every scan; rebuilding all buttons each time
+        // interrupts taps/drag and churns the main thread. Skip when
+        // nothing visible changed.
+        val signature = listOf(
+            isGemRegisterMode, selectedGemColor, GemTemplateStore.baseCount(),
+            useRemoteServer, isScanEnabled, showDebugDots,
+            lastResult.rows, lastResult.cols, lastResult.moving,
+            lastResult.moves.size, lastResult.setupMoves.size
+        ).joinToString("|")
+        if (signature == lastControlSignature && view.childCount > 0) return
+        lastControlSignature = signature
         view.removeAllViews()
         val ctx = applicationContext
 
@@ -926,8 +946,13 @@ class SolverService : Service() {
         logDialogView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
         controlView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
         overlayView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
-        GemTemplateStore.release()
-        ZeroMistakeEngine.resetTemporal()
+        // Release native Mats on the background thread, after any
+        // in-flight scan: releasing on the main thread while a scan
+        // uses the templates is a native use-after-release crash.
+        bgHandler?.post {
+            GemTemplateStore.release()
+            ZeroMistakeEngine.resetTemporal()
+        }
         bgThread?.quitSafely()
         super.onDestroy()
     }

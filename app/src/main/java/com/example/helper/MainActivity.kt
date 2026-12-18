@@ -61,6 +61,7 @@ class MainActivity : AppCompatActivity() {
         if (requestCode == REQUEST_OVERLAY_PERMISSION) {
             if (Settings.canDrawOverlays(this)) {
                 Toast.makeText(this, "오버레이 권한 허용 완료", Toast.LENGTH_SHORT).show()
+                startScreenCaptureRequest()
             }
         } 
         else if (requestCode == REQUEST_MEDIA_PROJECTION) {

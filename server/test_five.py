@@ -285,6 +285,51 @@ def test_setup_end_hole_rejected():
     print("PASS setup end hole rejected; setups found:", setups)
     return True
 
+
+def test_five_line_longer_direction():
+    # 십자: 가로 5, 세로 7이면 더 긴 세로 라인을 보고해야 한다.
+    g = np.full((7, 7), 2, dtype=np.int32)
+    g[3, :5] = 1
+    g[:, 2] = 1
+    line = eng._five_line(g, 3, 2)
+    assert len(line) == 7, f"더 긴 라인이 아님: {line}"
+    print("PASS five_line longer direction:", line)
+    return True
+
+def test_setup_movable_travels_with_gem():
+    # 구멍에 스페셜 자리에서 온 movable 젬이 들어가면, 셀의 옛
+    # movable=False로 판단해 setup을 버리면 안 된다.
+    g = np.array([
+        [2, 3, 4, 5, 1, 2],
+        [3, 4, 5, 1, 2, 3],
+        [4, 5, 2, 3, 4, 5],
+        [1, 1, 0, 1, 1, 2],
+        [5, 1, 1, 2, 3, 4],
+        [2, 3, 4, 5, 1, 2],
+    ], dtype=np.int32)
+    movable = np.ones(g.shape, dtype=bool)
+    movable[3, 2] = False  # SPECIAL
+    sim = g.copy()
+    sim[3, 2], sim[2, 2] = sim[2, 2], sim[3, 2]
+    assert not eng._has_existing_match3(sim)
+    mov_sim = movable.copy()
+    mov_sim[3, 2], mov_sim[2, 2] = movable[2, 2], movable[3, 2]
+    wins = eng._setup_windows(sim, mov_sim, 3, 2)
+    assert any(w["color"] == 1 and w["hole"] == (3, 2) and w["fill"] == (4, 2) for w in wins), f"setup 누락: {wins}"
+    print("PASS setup movable travels with gem:", wins[0])
+    return True
+
+def test_save_template_validation():
+    # 범위 밖 color/pitch는 템플릿을 건드리기 전에 거부돼야 한다.
+    for color, pitch in [(99, 0.105), (0, 0.105), (1, 0.0), (1, -1.0), (1, 5.0)]:
+        try:
+            eng.save_template(color, b"not-an-image", pitch)
+        except ValueError:
+            continue
+        raise AssertionError(f"color={color} pitch={pitch}가 거부되지 않음")
+    print("PASS save_template validation")
+    return True
+
 if __name__ == "__main__":
     test_horizontal_five()
     test_vertical_five()
@@ -297,4 +342,7 @@ if __name__ == "__main__":
     test_setup_middle_hole()
     test_setup_windows_direct()
     test_setup_end_hole_rejected()
+    test_five_line_longer_direction()
+    test_setup_movable_travels_with_gem()
+    test_save_template_validation()
     print("ALL TESTS PASSED")

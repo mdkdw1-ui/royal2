@@ -315,7 +315,6 @@ object ZeroMistakeEngine {
                 }
                 if (hsvColor == 0) continue
                 if (resolvedColor == bestC && templateMargin < 0.05f && scaledTpls.size > 1) continue
-                if (resolvedColor != bestC && templateMargin >= 0.15f && templateMargin < 0.05f) continue
 
                 val stBest = scaledTpls[resolvedColor] ?: scaledTpls[bestC] ?: continue
                 val edgeCorr = evalPatchEdge(edgeFloats, WORK_W, px, py, inSz, stBest.innerEdgeVec)
@@ -420,7 +419,13 @@ object ZeroMistakeEngine {
                             val tplPy = (cy - inSz / 2f).roundToInt()
                             var bestTplCorr = -1f
                             if (tplPx >= 0 && tplPy >= 0 && tplPx + inSz <= WORK_W && tplPy + inSz <= workH) {
-                                for ((_, st) in scaledTpls) {
+                                // Evidence must match the claimed colour
+                                // when its template exists (server v2.11
+                                // same rule); purple is optional, so fall
+                                // back to any template only then.
+                                val claim = scaledTpls[sample.code]
+                                val pool = if (claim != null) listOf(claim) else scaledTpls.values.toList()
+                                for (st in pool) {
                                     val (corr, _) = evalPatchRgb(rgbBytes, WORK_W, tplPx, tplPy, inSz, st)
                                     if (corr > bestTplCorr) bestTplCorr = corr
                                 }
@@ -486,10 +491,10 @@ object ZeroMistakeEngine {
                 }
                 if (samples.count { (it.code in 1..5 || it.code == BLOCKED) && it.boardBgRatio > 0.02f } < 2) break
                 val newColor = Array(rows) { rr ->
-                    IntArray(cols + 1) { cc -> if (cc == 0) samples[rr].code else colorGrid[rr][cc - 1] }
+                    IntArray(cols + 1) { cc -> if (cc == 0) (if (samples[rr].boardBgRatio > 0.02f) samples[rr].code else HOLE) else colorGrid[rr][cc - 1] }
                 }
                 val newMovable = Array(rows) { rr ->
-                    BooleanArray(cols + 1) { cc -> if (cc == 0) samples[rr].movable else movableGrid[rr][cc - 1] }
+                    BooleanArray(cols + 1) { cc -> if (cc == 0) (samples[rr].movable && samples[rr].boardBgRatio > 0.02f) else movableGrid[rr][cc - 1] }
                 }
                 val newScore = Array(rows) { rr ->
                     FloatArray(cols + 1) { cc -> if (cc == 0) -1f else bestGridScore[rr][cc - 1] }
@@ -509,10 +514,10 @@ object ZeroMistakeEngine {
                 }
                 if (samples.count { (it.code in 1..5 || it.code == BLOCKED) && it.boardBgRatio > 0.02f } < 2) break
                 val newColor = Array(rows) { rr ->
-                    IntArray(cols + 1) { cc -> if (cc == cols) samples[rr].code else colorGrid[rr][cc] }
+                    IntArray(cols + 1) { cc -> if (cc == cols) (if (samples[rr].boardBgRatio > 0.02f) samples[rr].code else HOLE) else colorGrid[rr][cc] }
                 }
                 val newMovable = Array(rows) { rr ->
-                    BooleanArray(cols + 1) { cc -> if (cc == cols) samples[rr].movable else movableGrid[rr][cc] }
+                    BooleanArray(cols + 1) { cc -> if (cc == cols) (samples[rr].movable && samples[rr].boardBgRatio > 0.02f) else movableGrid[rr][cc] }
                 }
                 val newScore = Array(rows) { rr ->
                     FloatArray(cols + 1) { cc -> if (cc == cols) -1f else bestGridScore[rr][cc] }
@@ -531,10 +536,10 @@ object ZeroMistakeEngine {
                 }
                 if (samples.count { (it.code in 1..5 || it.code == BLOCKED) && it.boardBgRatio > 0.02f } < 2) break
                 val newColor = Array(rows + 1) { rr ->
-                    IntArray(cols) { cc -> if (rr == 0) samples[cc].code else colorGrid[rr - 1][cc] }
+                    IntArray(cols) { cc -> if (rr == 0) (if (samples[cc].boardBgRatio > 0.02f) samples[cc].code else HOLE) else colorGrid[rr - 1][cc] }
                 }
                 val newMovable = Array(rows + 1) { rr ->
-                    BooleanArray(cols) { cc -> if (rr == 0) samples[cc].movable else movableGrid[rr - 1][cc] }
+                    BooleanArray(cols) { cc -> if (rr == 0) (samples[cc].movable && samples[cc].boardBgRatio > 0.02f) else movableGrid[rr - 1][cc] }
                 }
                 val newScore = Array(rows + 1) { rr ->
                     FloatArray(cols) { cc -> if (rr == 0) -1f else bestGridScore[rr - 1][cc] }
@@ -554,10 +559,10 @@ object ZeroMistakeEngine {
                 }
                 if (samples.count { (it.code in 1..5 || it.code == BLOCKED) && it.boardBgRatio > 0.02f } < 2) break
                 val newColor = Array(rows + 1) { rr ->
-                    IntArray(cols) { cc -> if (rr == rows) samples[cc].code else colorGrid[rr][cc] }
+                    IntArray(cols) { cc -> if (rr == rows) (if (samples[cc].boardBgRatio > 0.02f) samples[cc].code else HOLE) else colorGrid[rr][cc] }
                 }
                 val newMovable = Array(rows + 1) { rr ->
-                    BooleanArray(cols) { cc -> if (rr == rows) samples[cc].movable else movableGrid[rr][cc] }
+                    BooleanArray(cols) { cc -> if (rr == rows) (samples[cc].movable && samples[cc].boardBgRatio > 0.02f) else movableGrid[rr][cc] }
                 }
                 val newScore = Array(rows + 1) { rr ->
                     FloatArray(cols) { cc -> if (rr == rows) -1f else bestGridScore[rr][cc] }
@@ -951,17 +956,14 @@ object ZeroMistakeEngine {
         if (vals.isEmpty() || pitch <= 1e-3f) return initialPhase
         var phase = initialPhase
         repeat(2) {
-            var sum = 0.0
-            var count = 0
-            for (v in vals) {
+            // Inliers only (server _refine_phase same rule): one
+            // off-grid false peak must not drag the whole phase.
+            val inliers = vals.filter { v ->
                 val idx = ((v - phase) / pitch).roundToInt()
-                val err = v - (phase + idx * pitch)
-                sum += err
-                count++
+                abs(v - (phase + idx * pitch)) <= pitch * 0.22f
             }
-            if (count > 0) {
-                phase += (sum / count).toFloat()
-                phase = ((phase % pitch) + pitch) % pitch
+            if (inliers.size >= 3) {
+                phase = circularPhase(inliers, pitch)
             }
         }
         return phase
@@ -1206,8 +1208,6 @@ object ZeroMistakeEngine {
             hLine.add(r to cc)
             cc++
         }
-        if (hLine.size >= 5) return hLine
-
         var rr = r
         while (rr > 0 && grid[rr - 1][c] == color) rr--
         val vLine = mutableListOf<Pair<Int, Int>>()
@@ -1215,6 +1215,8 @@ object ZeroMistakeEngine {
             vLine.add(rr to c)
             rr++
         }
+        // Cross: report the longer direction (server v2.11 same rule).
+        if (hLine.size >= 5 && hLine.size >= vLine.size) return hLine
         return if (vLine.size >= 5) vLine else emptyList()
     }
 }

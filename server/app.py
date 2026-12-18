@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -8,16 +9,21 @@ from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import Request, FastAPI, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 cv2.setNumThreads(1)  # measured: 2 threads made matchTemplate slower on this box (60ms -> 132ms/call)
 
-VERSION = "2.10"
+VERSION = "2.11"
 
 app = FastAPI(title="Royal2 Zero-Mistake Vision Server v2")
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "templates_db")
+TOKEN_PATH = os.path.expanduser("~/royal2.token")
+try:
+    ROYAL_TOKEN = open(TOKEN_PATH).read().strip()
+except Exception:
+    ROYAL_TOKEN = ""
 os.makedirs(DATA_DIR, exist_ok=True)
 META_PATH = os.path.join(DATA_DIR, "meta.json")
 
@@ -82,7 +88,9 @@ class ZeroMistakeServerEngine:
                 try:
                     with open(META_PATH, "r", encoding="utf-8") as f:
                         meta = json.load(f)
-                        self.pitch_ratio = float(meta.get("pitch_ratio", 0.105))
+                        _pr = float(meta.get("pitch_ratio", 0.105))
+                        if math.isfinite(_pr) and 0.05 <= _pr <= 0.20:
+                            self.pitch_ratio = _pr
                 except Exception:
                     pass
             for c in range(1, 6):
@@ -94,6 +102,16 @@ class ZeroMistakeServerEngine:
                         self.templates[c] = self._prepare_template(img64)
 
     def save_template(self, color: int, img_bytes: bytes, pitch_ratio: float):
+        # Reject out-of-range input before it can poison the template set:
+        # color 99 used to fall into the purple mask branch and save a
+        # gem_99.png that then polluted matching, and pitch_ratio 0/-1/5
+        # was stored verbatim and broke every later grid.
+        if color not in (1, 2, 3, 4, 5):
+            raise ValueError("color must be 1..5")
+        if not (math.isfinite(pitch_ratio) and 0.05 <= pitch_ratio <= 0.20):
+            raise ValueError("pitch_ratio out of range")
+        if len(img_bytes) > 2_000_000:
+            raise ValueError("template image too large")
         arr = np.frombuffer(img_bytes, np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if img is None:
@@ -144,6 +162,9 @@ class ZeroMistakeServerEngine:
             self.best_scale = None
             self.prev_moves = []
             self.prev_grid_hash = None
+            self.prev_gray = None
+            self.latest_debug_jpg = None
+            self.latest_stats = {"status": "waiting"}
 
     @staticmethod
     def _pearson_zero_norm(patch: np.ndarray, tpl_norm: np.ndarray, n: int) -> float:
@@ -265,8 +286,6 @@ class ZeroMistakeServerEngine:
         while cc < cols and grid[r, cc] == color:
             hline.append((r, cc))
             cc += 1
-        if len(hline) >= 5:
-            return hline
         rr = r
         while rr > 0 and grid[rr - 1, c] == color:
             rr -= 1
@@ -274,6 +293,10 @@ class ZeroMistakeServerEngine:
         while rr < rows and grid[rr, c] == color:
             vline.append((rr, c))
             rr += 1
+        # Both directions can be >=5 (cross); report the longer line so
+        # sorting/highlighting reflects the real match length.
+        if len(hline) >= 5 and len(hline) >= len(vline):
+            return hline
         if len(vline) >= 5:
             return vline
         return []
@@ -917,7 +940,14 @@ class ZeroMistakeServerEngine:
                         tpl_py = int(round(cy - in_sz / 2.0))
                         if tpl_px >= 0 and tpl_py >= 0 and tpl_px + in_sz <= work_w and tpl_py + in_sz <= work_h:
                             tpl_patch = work_bgr[tpl_py:tpl_py + in_sz, tpl_px:tpl_px + in_sz]
-                            for _c, _st in scaled_tpls.items():
+                            # Evidence must match the claimed colour: a patch
+                            # matching the yellow template must not validate
+                            # an HSV-red cell. Only when that colour has no
+                            # template (purple is optional) fall back to the
+                            # best correlation over the templates we have.
+                            _claim = scaled_tpls.get(int(code))
+                            _pool = {int(code): _claim} if _claim is not None else scaled_tpls
+                            for _c, _st in _pool.items():
                                 _corr = min(
                                     self._pearson_zero_norm(tpl_patch[:, :, _ch], _st["ib_norm"][_ch], n_in)
                                     for _ch in range(3)
@@ -1169,7 +1199,13 @@ class ZeroMistakeServerEngine:
                         # (A hole at the end of the 5-window leaves a 3- or
                         # 4-run, which the game would clear, so only a
                         # middle hole survives this check.)
-                        _setups = self._setup_windows(sim, movable_grid, r, c) + self._setup_windows(sim, movable_grid, nr, nc)
+                        # Movable flags belong to gems, not cells: after the
+                        # swap the hole may hold a movable gem that came
+                        # from a SPECIAL cell (movable=False), and judging
+                        # it by the cell's old flag rejects a real setup.
+                        _mov_sim = movable_grid.copy()
+                        _mov_sim[r, c], _mov_sim[nr, nc] = movable_grid[nr, nc], movable_grid[r, c]
+                        _setups = self._setup_windows(sim, _mov_sim, r, c) + self._setup_windows(sim, _mov_sim, nr, nc)
                         if _setups and not self._has_existing_match3(sim):
                             seen_setup = set()
                             for _sw in _setups:
@@ -1389,19 +1425,31 @@ class ZeroMistakeServerEngine:
 
 
 engine = ZeroMistakeServerEngine()
+_record_state: dict = {}
+
+
+def _authorized(request: Request) -> bool:
+    # Fail closed: without ~/royal2.token nothing is served, so opening
+    # port 40001 to 0.0.0.0/0 never leaves the server unprotected.
+    return bool(ROYAL_TOKEN) and hmac.compare_digest(request.headers.get("X-Royal-Token", ""), ROYAL_TOKEN)
 
 
 @app.get("/health")
-def health():
+def health(request: Request):
+    if not _authorized(request):
+        return {"ok": True, "version": VERSION}
     return {"ok": True, "version": VERSION, "templates": sorted(list(engine.templates.keys())), "pitch_ratio": engine.pitch_ratio}
 
 
 @app.post("/upload_gem")
 async def upload_gem(
+    request: Request,
     color: int = Form(...),
     pitch_ratio: float = Form(...),
     file: UploadFile = File(...),
 ):
+    if not _authorized(request):
+        return Response(status_code=401)
     data = await file.read()
     try:
         engine.save_template(color, data, pitch_ratio)
@@ -1411,24 +1459,71 @@ async def upload_gem(
 
 
 @app.post("/clear_gems")
-def clear_gems():
+def clear_gems(request: Request):
+    if not _authorized(request):
+        return Response(status_code=401)
     engine.clear_templates()
     return {"ok": True}
 
 
 @app.post("/analyze")
 async def analyze(
+    request: Request,
     screen_w: int = Form(...),
     screen_h: int = Form(...),
     roi_top: int = Form(...),
     file: UploadFile = File(...),
 ):
+    if not _authorized(request):
+        return Response(status_code=401)
+    if not (100 <= screen_w <= 10000 and 100 <= screen_h <= 10000 and 0 <= roi_top < screen_h):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "bad screen geometry"})
     data = await file.read()
-    return engine.analyze(data, screen_w, screen_h, roi_top)
+    if len(data) > 5_000_000:
+        return JSONResponse(status_code=413, content={"ok": False, "error": "frame too large"})
+    result = engine.analyze(data, screen_w, screen_h, roi_top)
+    try:
+        # 실패로 볼 만한 판만 남깁니다. moving/ok/setup은 저장하지 않습니다.
+        if result.get("reason") not in ("no_five", "no_board"):
+            return result
+        import datetime, json
+        # 같은 판을 스캔할 때마다 저장하면 디스크가 금방 찹니다.
+        # 같은 그리드는 2분 안에 한 번만 남기고, 하루 상한도 둡니다.
+        _key = (result.get("reason"), result.get("rows"), result.get("cols"),
+                json.dumps(result.get("grid") or []))
+        _now = time.time()
+        if _record_state.get("key") == _key and _now - _record_state.get("ts", 0) < 120:
+            return result
+        day = datetime.datetime.now().strftime("%Y%m%d")
+        folder = os.path.join(DATA_DIR, "records", day)
+        os.makedirs(folder, exist_ok=True)
+        if len(os.listdir(folder)) >= 1000:
+            return result
+        _record_state["key"] = _key
+        _record_state["ts"] = _now
+        stamp = datetime.datetime.now().strftime("%H%M%S_%f")[:13]
+        status = str(result.get("reason", "unknown"))
+        with open(os.path.join(folder, f"{stamp}_{status}.jpg"), "wb") as f:
+            f.write(data)
+        with open(os.path.join(folder, f"{stamp}_{status}.json"), "w") as f:
+            json.dump(result, f, ensure_ascii=False)
+        # 14일 지난 날짜 폴더만 지웁니다(개수 기준이면 오래된 기록이
+        # 14개 폴더 안에 영원히 남거나, 최근 기록이 지워질 수 있습니다).
+        base = os.path.join(DATA_DIR, "records")
+        _cutoff = (datetime.datetime.now() - datetime.timedelta(days=14)).strftime("%Y%m%d")
+        for name in os.listdir(base):
+            if len(name) == 8 and name.isdigit() and name < _cutoff:
+                import shutil
+                shutil.rmtree(os.path.join(base, name), ignore_errors=True)
+    except Exception:
+        pass
+    return result
 
 
 @app.get("/debug/image")
-def debug_image():
+def debug_image(request: Request):
+    if not _authorized(request):
+        return Response(status_code=401)
     with engine.lock:
         jpg = engine.latest_debug_jpg
     if not jpg:
@@ -1437,7 +1532,9 @@ def debug_image():
 
 
 @app.get("/", response_class=HTMLResponse)
-def dashboard():
+def dashboard(request: Request):
+    if not _authorized(request):
+        return Response(status_code=401)
     return """<!doctype html>
 <html><head><meta charset="utf-8"><title>Royal2 Debug v2</title>
 <style>body{background:#111;color:#eee;font-family:sans-serif;text-align:center;margin:16px}

@@ -68,7 +68,8 @@ object GemTemplateStore {
 
     fun load(context: Context) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val savedRatio = prefs.getFloat(KEY_PITCH_RATIO, 0.105f)
+        val savedRaw = prefs.getFloat(KEY_PITCH_RATIO, 0.105f)
+        val savedRatio = if (savedRaw in 0.05f..0.20f) savedRaw else 0.105f
         val loaded = mutableMapOf<Int, GemTemplateData>()
         val d = dir(context)
         for (c in 1..5) {
@@ -92,6 +93,7 @@ object GemTemplateStore {
     }
 
     fun registerFromTap(context: Context, fullBitmap: Bitmap, color: Int, tapX: Float, tapY: Float): GemTemplateData {
+        require(color in 1..5) { "color must be 1..5" }
         val estPitch = estimatePitch(fullBitmap)
         val (cx, cy, cellSize) = snapTapToCenter(fullBitmap, tapX, tapY, estPitch)
 
