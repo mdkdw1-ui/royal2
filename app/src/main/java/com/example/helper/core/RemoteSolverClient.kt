@@ -10,6 +10,7 @@ import java.net.URL
 import kotlin.math.roundToInt
 
 object RemoteSolverClient {
+    var token: String = ""
 
     fun uploadGem(serverUrl: String, color: Int, pitchRatio: Float, pngBytes: ByteArray): Boolean {
         val base = serverUrl.trimEnd('/')
@@ -21,6 +22,7 @@ object RemoteSolverClient {
             connectTimeout = 3000
             readTimeout = 4000
             setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+            if (token.isNotBlank()) setRequestProperty("X-Royal-Token", token)
         }
         return try {
             DataOutputStream(conn.outputStream).use { out ->
@@ -89,6 +91,7 @@ object RemoteSolverClient {
             connectTimeout = 5000
             readTimeout = 10000
             setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+            if (token.isNotBlank()) setRequestProperty("X-Royal-Token", token)
         }
         return try {
             DataOutputStream(conn.outputStream).use { out ->

@@ -87,6 +87,7 @@ class SolverService : Service() {
 
     private var useRemoteServer = false
     private var serverUrl = ""
+    private var serverToken = ""
 
     private var lastResult = EngineResult(false, 0, 0, 0f, 0f, emptyList(), emptyList())
     private val scanIntervalMs = 380L
@@ -770,6 +771,17 @@ class SolverService : Service() {
                 layoutParams = LinearLayout.LayoutParams(dpToPx(260), ViewGroup.LayoutParams.WRAP_CONTENT)
             }
             box.addView(et)
+            val etToken = EditText(ctx).apply {
+                hint = "토큰 (안 보이게 입력)"
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                setText(serverToken)
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.GRAY)
+                setBackgroundColor(Color.parseColor("#333333"))
+                setPadding(16, 12, 16, 12)
+                layoutParams = LinearLayout.LayoutParams(dpToPx(260), ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            box.addView(etToken)
 
             val row = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -782,6 +794,8 @@ class SolverService : Service() {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(2, 0, 2, 0) }
                 setOnClickListener {
                     serverUrl = et.text.toString().trim()
+                    serverToken = etToken.text.toString().trim()
+                    RemoteSolverClient.token = serverToken
                     useRemoteServer = serverUrl.isNotBlank()
                     saveSettings()
                     // 저장된 템플릿을 서버에 올리지 않는다. 앱에
@@ -880,6 +894,7 @@ class SolverService : Service() {
         getSharedPreferences("OOXOO_V2", Context.MODE_PRIVATE).edit()
             .putBoolean("useRemote", useRemoteServer)
             .putString("serverUrl", serverUrl)
+            .putString("serverToken", serverToken)
             .apply()
     }
 
@@ -887,6 +902,8 @@ class SolverService : Service() {
         val p = getSharedPreferences("OOXOO_V2", Context.MODE_PRIVATE)
         useRemoteServer = p.getBoolean("useRemote", false)
         serverUrl = p.getString("serverUrl", "") ?: ""
+        serverToken = p.getString("serverToken", "") ?: ""
+        RemoteSolverClient.token = serverToken
     }
 
     private fun getRealScreenMetrics(): Pair<Int, Int> {
