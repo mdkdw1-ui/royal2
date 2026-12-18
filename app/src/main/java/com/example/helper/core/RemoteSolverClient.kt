@@ -46,6 +46,7 @@ object RemoteSolverClient {
             requestMethod = "POST"
             connectTimeout = 3000
             readTimeout = 4000
+            if (token.isNotBlank()) setRequestProperty("X-Royal-Token", token)
         }
         return try {
             conn.responseCode in 200..299
