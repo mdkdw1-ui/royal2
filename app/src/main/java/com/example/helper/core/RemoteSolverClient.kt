@@ -100,6 +100,9 @@ object RemoteSolverClient {
             readTimeout = 10000
             setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             if (token.isNotBlank()) setRequestProperty("X-Royal-Token", token)
+            // v1.094: reuse the TCP connection across scans instead of
+            // a fresh handshake to the server on every frame.
+            setRequestProperty("Connection", "keep-alive")
         }
         return try {
             DataOutputStream(conn.outputStream).use { out ->
@@ -109,14 +112,19 @@ object RemoteSolverClient {
                 writeFile(out, boundary, "file", "frame.jpg", "image/jpeg", jpegBytes)
                 out.writeBytes("--$boundary--\r\n")
             }
-            if (conn.responseCode != 200) return null
-            val body = conn.inputStream.bufferedReader().readText()
+            if (conn.responseCode != 200) {
+                // Drain + close so the connection can return to the pool.
+                try { conn.errorStream?.use { it.readBytes() } } catch (_: Exception) {}
+                return null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
             parseResult(body)
         } catch (_: Exception) {
             null
-        } finally {
-            conn.disconnect()
         }
+        // No disconnect(): with the body fully read and closed above,
+        // HttpURLConnection returns the socket to its keep-alive pool,
+        // so the next scan skips the TCP handshake.
     }
 
     private fun parseResult(body: String): EngineResult {

@@ -17,9 +17,10 @@ import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
-import android.media.AudioManager
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.ImageReader
-import android.media.ToneGenerator
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Binder
@@ -55,6 +56,7 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.PI
 
 class SolverService : Service() {
 
@@ -90,7 +92,14 @@ class SolverService : Service() {
     private var serverToken = ""
 
     private var lastResult = EngineResult(false, 0, 0, 0f, 0f, emptyList(), emptyList())
-    private val scanIntervalMs = 380L
+    // v1.094: target period between scan *starts*. The old loop waited
+    // a fixed 380ms after each scan finished, so a found match could
+    // sit unseen for analysis-time + 380ms. Now the next scan starts
+    // 250ms after the previous one started (at least 60ms after it
+    // finished, so a slow scan never busy-loops).
+    private val scanPeriodMs = 250L
+    private val scanMinGapMs = 60L
+    private var chimeTrack: AudioTrack? = null
     // 마지막으로 알린 5매치의 키. 같은 수가 계속 보여도 매번 울리지 않고,
     // 수가 바뀌거나 사라졌다가 다시 생겼을 때만 알린다.
     private var lastAnnouncedMoveKey: String? = null
@@ -172,13 +181,14 @@ class SolverService : Service() {
 
             val (w, h) = getRealScreenMetrics()
             val dpi = resources.displayMetrics.densityDpi
-            imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+            imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
             virtualDisplay = mediaProjection?.createVirtualDisplay(
                 "OOXOO_Capture", w, h, dpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 imageReader?.surface, null, bgHandler
             )
             isCapturing = true
+            ensureChimeTrack()
             mainHandler.post {
                 startScanLoop()
                 Toast.makeText(applicationContext, "✅ 화면 감시 시작", Toast.LENGTH_SHORT).show()
@@ -202,10 +212,13 @@ class SolverService : Service() {
         val r = object : Runnable {
             override fun run() {
                 if (!isCapturing) return
+                val startedAt = System.currentTimeMillis()
                 if (isScanEnabled && !isGemRegisterMode && !isScanning) {
                     performScanOnce()
                 }
-                bgHandler?.postDelayed(this, scanIntervalMs)
+                val elapsed = System.currentTimeMillis() - startedAt
+                val delay = maxOf(scanMinGapMs, scanPeriodMs - elapsed)
+                bgHandler?.postDelayed(this, delay)
             }
         }
         scanRunnable = r
@@ -220,9 +233,11 @@ class SolverService : Service() {
     private fun acquireScreenBitmap(): Bitmap? {
         val reader = imageReader ?: return null
         var image = reader.acquireLatestImage()
-        if (image == null) {
-            try { Thread.sleep(30) } catch (_: Exception) {}
+        var tries = 0
+        while (image == null && tries < 4) {
+            try { Thread.sleep(8) } catch (_: Exception) {}
             image = reader.acquireLatestImage()
+            tries++
         }
         image ?: return null
         return try {
@@ -242,7 +257,70 @@ class SolverService : Service() {
         }
     }
 
-    // 5매치를 찾은 즉시 진동 + 삐 소리로 알린다. 화살표만 그려 두면
+    // 부드러운 딩동 차임(높은 음 -> 낮은 음)을 미리 만들어 둔다.
+    // 매번 ToneGenerator를 새로 만들던 삐 소리보다 시작이 빠르고 소리도 부드럽다.
+    // 진폭 0.22로 낮게 유지한다(기존 볼륨 30 이하 수준).
+    private fun ensureChimeTrack(): AudioTrack? {
+        chimeTrack?.let { return it }
+        return try {
+            val sampleRate = 44100
+            val notes = listOf(1567.98 to 0.16, 1174.66 to 0.28) // G6 -> D6
+            val totalSamples = notes.sumOf { (it.second * sampleRate).toInt() }
+            val pcm = ShortArray(totalSamples)
+            var offset = 0
+            for ((freq, seconds) in notes) {
+                val n = (seconds * sampleRate).toInt()
+                for (i in 0 until n) {
+                    val tSec = i.toDouble() / sampleRate
+                    // 빠른 어택 + 지수 감쇠로 차임처럼 울리고 사라진다.
+                    val attack = minOf(1.0, i / (0.008 * sampleRate))
+                    val decay = kotlin.math.exp(-3.2 * tSec / seconds)
+                    val env = attack * decay
+                    // 기본음 + 약한 배음으로 딱딱하지 않게.
+                    val wave = sin(2.0 * PI * freq * tSec) +
+                        0.25 * sin(2.0 * PI * freq * 2.0 * tSec)
+                    pcm[offset + i] = (wave / 1.25 * env * 0.22 * Short.MAX_VALUE).toInt().toShort()
+                }
+                offset += n
+            }
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(sampleRate)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(pcm.size * 2)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            track.write(pcm, 0, pcm.size)
+            chimeTrack = track
+            track
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun playChime() {
+        try {
+            val track = ensureChimeTrack() ?: return
+            // 다시 울릴 때도 처음부터: 재생 중이면 멈추고 위치를 되돌린다.
+            try { track.pause() } catch (_: Exception) {}
+            try { track.flush() } catch (_: Exception) {}
+            track.setPlaybackHeadPosition(0)
+            track.play()
+        } catch (_: Exception) {
+        }
+    }
+
+    // 5매치를 찾은 즉시 진동 + 차임으로 알린다. 화살표만 그려 두면
     // 사용자가 화면을 보고 있지 않을 때 놓치기 때문이다.
     private fun notifyFiveMatch() {
         try {
@@ -255,13 +333,7 @@ class SolverService : Service() {
             }
         } catch (_: Exception) {
         }
-        try {
-            // v1.090: beep volume 80 -> 30 (less than half; was too loud).
-            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 30)
-            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 180)
-            mainHandler.postDelayed({ try { tone.release() } catch (_: Exception) {} }, 400)
-        } catch (_: Exception) {
-        }
+        playChime()
     }
 
     private fun performScanOnce() {
@@ -292,11 +364,14 @@ class SolverService : Service() {
                 val isNewMove = moveKey != null && moveKey != lastAnnouncedMoveKey
                 if (moveKey == null) lastAnnouncedMoveKey = null
                 if (isNewMove) lastAnnouncedMoveKey = moveKey
+                // v1.094: sound/vibration first, on this background
+                // thread, instead of waiting behind the main-thread UI
+                // refresh (overlay redraw + control rebuild).
+                if (isNewMove) notifyFiveMatch()
                 mainHandler.post {
                     overlayView?.updateResult(res)
                     refreshControlUI()
                     if (isNewMove) {
-                        notifyFiveMatch()
                         Toast.makeText(applicationContext, "5매치 발견!", Toast.LENGTH_SHORT).show()
                     }
                 }
@@ -941,6 +1016,8 @@ class SolverService : Service() {
     private fun dpToPx(dp: Int) = (dp * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
+        try { chimeTrack?.release() } catch (_: Exception) {}
+        chimeTrack = null
         stopCapture()
         hideServerDialog()
         logDialogView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
