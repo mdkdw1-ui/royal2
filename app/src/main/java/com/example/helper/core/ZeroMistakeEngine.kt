@@ -121,7 +121,8 @@ object ZeroMistakeEngine {
         val hueStd: Float,
         val ringRatio: Float,
         val boardBgRatio: Float = 0f,
-        val brightFrac: Float = 0f
+        val brightFrac: Float = 0f,
+        val orangeRatio: Float = 0f
     )
 
     fun analyze(fullBitmap: Bitmap): EngineResult {
@@ -459,10 +460,16 @@ object ZeroMistakeEngine {
                                     sample.h in 52f..66f && sample.s >= 200f &&
                                     sample.v >= 180f && sample.hueStd <= 4.0f &&
                                     sample.brightFrac >= 0.40f
+                                // v1.095 (server v2.13 same rule): orange
+                                // obstacle blocks / golden statues fill the
+                                // whole cell (orangeRatio 0.84-1.0) while a
+                                // genuine yellow crown leaves board
+                                // background at the corners (0.55-0.68).
                                 val confidentYellow = sample.code == 2 &&
                                     sample.h in 20f..30f && sample.s >= 210f &&
                                     sample.v >= 230f && sample.hueStd <= 3.0f &&
-                                    sample.brightFrac >= 0.90f
+                                    sample.brightFrac >= 0.90f &&
+                                    sample.orangeRatio <= 0.75f
                                 if (confidentBlue || confidentGreen || confidentYellow) {
                                     colorGrid[r][c] = sample.code
                                     movableGrid[r][c] = sample.movable
@@ -1139,15 +1146,15 @@ object ZeroMistakeEngine {
 
         // 분홍 조개: 중심색과 무관하게 BLOCKED. 보드 배경/갈색 바닥은 HOLE.
         if (pinkRatio > 0.10f) {
-            return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac)
+            return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac, orangeRatio)
         }
         // 분홍 타일: 평평한 마젠타 타일, 보라 젬이 아니다. (v1.086)
         if (magentaRatio > 0.40f) {
-            return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac)
+            return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac, orangeRatio)
         }
         // 보라 화분: 중심은 보라지만 화분 테두리가 주황. 진짜 보라 젬은 주황이 거의 없다. (v1.086)
         if (stats.h in 135f..155f && orangeRatio > 0.15f) {
-            return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac)
+            return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac, orangeRatio)
         }
         // v1.088 장애물 가드 (13장 코퍼스 검증; 진짜 젬은 하나도 안 건드림):
         // - 로켓/파랑컵: 노랑으로 읽히는데 hue_std가 진짜 노랑(<=3.8)보다 훨씬 높음.
@@ -1155,12 +1162,12 @@ object ZeroMistakeEngine {
         // - 연파랑컵: 파랑으로 읽히는데 hue가 낮고 어두움(진짜 파랑 v>=247, 컵 v=190).
         // - 로봇헬멧: 파랑회색, 채도 낮고 hue_std 높음(진짜 파랑 s>=235, hue_std<=4.0).
         val hc0 = hueToColor(stats.h)
-        if (hc0 == 2 && stats.hueStd > 5f) return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac)
-        if (hc0 == 1 && stats.s < 150f) return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac)
-        if (hc0 == 4 && stats.h < 95f && stats.v < 210f) return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac)
-        if (hc0 == 4 && stats.s < 160f && stats.hueStd > 10f && stats.h < 105f) return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac)
+        if (hc0 == 2 && stats.hueStd > 5f) return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac, orangeRatio)
+        if (hc0 == 1 && stats.s < 150f) return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac, orangeRatio)
+        if (hc0 == 4 && stats.h < 95f && stats.v < 210f) return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac, orangeRatio)
+        if (hc0 == 4 && stats.s < 160f && stats.hueStd > 10f && stats.h < 105f) return CellSample(BLOCKED, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac, orangeRatio)
         if (boardBgRatio > 0.55f || brownRatio > 0.5f) {
-            return CellSample(HOLE, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac)
+            return CellSample(HOLE, false, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac, orangeRatio)
         }
 
         val code: Int
@@ -1178,7 +1185,7 @@ object ZeroMistakeEngine {
             }
         }
         val finalMovable = code in 1..5 && movable
-        return CellSample(code, finalMovable, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac)
+        return CellSample(code, finalMovable, stats.h, stats.s, stats.v, stats.hueStd, ringRatio, boardBgRatio, stats.brightFrac, orangeRatio)
     }
 
     private fun computeGridHash(rows: Int, cols: Int, grid: Array<IntArray>, movableGrid: Array<BooleanArray>): String {
