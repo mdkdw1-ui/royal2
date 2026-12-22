@@ -259,7 +259,7 @@ class SolverService : Service() {
 
     // 부드러운 딩동 차임(높은 음 -> 낮은 음)을 미리 만들어 둔다.
     // 매번 ToneGenerator를 새로 만들던 삐 소리보다 시작이 빠르고 소리도 부드럽다.
-    // 진폭 0.22로 낮게 유지한다(기존 볼륨 30 이하 수준).
+    // 진폭 0.06으로 아주 낮게 유지한다(볼륨 30 수준이던 0.22의 약 8/30, 본인만 들릴 정도).
     private fun ensureChimeTrack(): AudioTrack? {
         chimeTrack?.let { return it }
         return try {
@@ -279,7 +279,7 @@ class SolverService : Service() {
                     // 기본음 + 약한 배음으로 딱딱하지 않게.
                     val wave = sin(2.0 * PI * freq * tSec) +
                         0.25 * sin(2.0 * PI * freq * 2.0 * tSec)
-                    pcm[offset + i] = (wave / 1.25 * env * 0.22 * Short.MAX_VALUE).toInt().toShort()
+                    pcm[offset + i] = (wave / 1.25 * env * 0.06 * Short.MAX_VALUE).toInt().toShort()
                 }
                 offset += n
             }
