@@ -890,7 +890,7 @@ class SolverService : Service() {
             isPanelMoreOpen = !isPanelMoreOpen
             refreshControlUI()
         })
-        btnRow.addView(miniBtn("–", "#455A64", widthDp = 26) {
+        btnRow.addView(miniBtn("미니", "#455A64", widthDp = 30) {
             isPanelMini = true
             isPanelMoreOpen = false
             Toast.makeText(ctx, "미니 모드 · 알약을 누르면 다시 펼쳐집니다", Toast.LENGTH_SHORT).show()
