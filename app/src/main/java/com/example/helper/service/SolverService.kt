@@ -105,6 +105,11 @@ class SolverService : Service() {
     private var lastAnnouncedMoveKey: String? = null
     private var scanRunnable: Runnable? = null
     private var lastControlSignature: String? = null
+    // v1.098: 화면에 보이는 플로팅 패널을 더 작게 — 기본 '소형' 배율(0.9) + 미니(접힘) 모드 + '⋯' 추가 버튼 줄.
+    // 0.78f=초소형, 0.9f=소형(기본), 1.0f=표준. 설정(⚙) 안에서 고른다.
+    private var panelScale = 0.9f
+    private var isPanelMini = false
+    private var isPanelMoreOpen = false
 
     inner class SolverBinder : Binder() {
         fun getService(): SolverService = this@SolverService
@@ -526,44 +531,65 @@ class SolverService : Service() {
             super.onDraw(canvas)
             val r = result
 
+            // v1.098: 게임 화면을 덜 가리도록 표시 크기를 줄였다. 셀 크기에 비례하고 상한은 예전 고정값의 약 70%.
+            // (예전 고정값: 점 r11, 원 r34/r38, 테두리 5, 화살표 10, 화살촉 28, 글자 32, 구멍 r20, 잠금 X ±10.)
+            val cell = if (r.cellW > 1f) r.cellW else 72f
+            val dotR = (cell * 0.10f).coerceIn(5f, 8f)
+            val lockHalf = (cell * 0.10f).coerceIn(4f, 7f)
+            val srcR = (cell * 0.32f).coerceIn(14f, 24f)
+            val tgtR = (cell * 0.36f).coerceIn(16f, 26f)
+            val headLen = (cell * 0.28f).coerceIn(12f, 20f)
+            val labelSize = (cell * 0.30f).coerceIn(13f, 22f)
+            val holeR = (cell * 0.20f).coerceIn(9f, 15f)
+
+            dotStroke.strokeWidth = (cell * 0.025f).coerceIn(1.2f, 1.8f)
+            lockPaint.strokeWidth = (cell * 0.037f).coerceIn(2f, 2.6f)
+            circleBorder.strokeWidth = (cell * 0.045f).coerceIn(2f, 3.2f)
+            arrowPaint.strokeWidth = (cell * 0.09f).coerceIn(4f, 7f)
+            setupArrowPaint.strokeWidth = arrowPaint.strokeWidth
+            setupHolePaint.strokeWidth = (cell * 0.045f).coerceIn(2f, 3.2f)
+            setupNextPaint.strokeWidth = (cell * 0.045f).coerceIn(2f, 3.2f)
+            setupNextPaint.pathEffect = DashPathEffect(floatArrayOf(cell * 0.13f, cell * 0.09f), 0f)
+            labelPaint.textSize = labelSize
+
             if (showDebugDots || isGemRegisterMode) {
                 for (g in r.gems) {
                     if (g.movable) {
                         dotPaint.color = gemColors[g.color] ?: Color.WHITE
-                        canvas.drawCircle(g.x, g.y, 11f, dotPaint)
-                        canvas.drawCircle(g.x, g.y, 11f, dotStroke)
+                        canvas.drawCircle(g.x, g.y, dotR, dotPaint)
+                        canvas.drawCircle(g.x, g.y, dotR, dotStroke)
                     } else {
-                        canvas.drawLine(g.x - 10f, g.y - 10f, g.x + 10f, g.y + 10f, lockPaint)
-                        canvas.drawLine(g.x + 10f, g.y - 10f, g.x - 10f, g.y + 10f, lockPaint)
+                        canvas.drawLine(g.x - lockHalf, g.y - lockHalf, g.x + lockHalf, g.y + lockHalf, lockPaint)
+                        canvas.drawLine(g.x + lockHalf, g.y - lockHalf, g.x - lockHalf, g.y + lockHalf, lockPaint)
                     }
                 }
             }
 
-            val halfW = (r.cellW * 0.46f).coerceAtLeast(24f)
-            val halfH = (r.cellH * 0.46f).coerceAtLeast(24f)
+            val halfW = (r.cellW * 0.36f).coerceAtLeast(16f)
+            val halfH = (r.cellH * 0.36f).coerceAtLeast(16f)
+            val labelDy = labelSize * 0.35f
             for (m in r.moves) {
                 for (pt in m.lineCoords) {
                     canvas.drawRect(pt.x - halfW, pt.y - halfH, pt.x + halfW, pt.y + halfH, lineBgPaint)
                 }
-                canvas.drawCircle(m.sourceX, m.sourceY, 34f, sourcePaint)
-                canvas.drawCircle(m.sourceX, m.sourceY, 34f, circleBorder)
-                canvas.drawText("O", m.sourceX, m.sourceY + 11f, labelPaint)
+                canvas.drawCircle(m.sourceX, m.sourceY, srcR, sourcePaint)
+                canvas.drawCircle(m.sourceX, m.sourceY, srcR, circleBorder)
+                canvas.drawText("O", m.sourceX, m.sourceY + labelDy, labelPaint)
 
                 canvas.drawLine(m.sourceX, m.sourceY, m.targetX, m.targetY, arrowPaint)
                 val ang = atan2((m.targetY - m.sourceY).toDouble(), (m.targetX - m.sourceX).toDouble())
-                val aLen = 28f
                 val aAng = Math.PI / 6
                 val head = Path().apply {
                     moveTo(m.targetX, m.targetY)
-                    lineTo((m.targetX - aLen * cos(ang - aAng)).toFloat(), (m.targetY - aLen * sin(ang - aAng)).toFloat())
-                    lineTo((m.targetX - aLen * cos(ang + aAng)).toFloat(), (m.targetY - aLen * sin(ang + aAng)).toFloat())
+                    lineTo((m.targetX - headLen * cos(ang - aAng)).toFloat(), (m.targetY - headLen * sin(ang - aAng)).toFloat())
+                    lineTo((m.targetX - headLen * cos(ang + aAng)).toFloat(), (m.targetY - headLen * sin(ang + aAng)).toFloat())
                     close()
                 }
                 canvas.drawPath(head, arrowHeadPaint)
 
-                canvas.drawCircle(m.targetX, m.targetY, 38f, targetPaint)
-                canvas.drawCircle(m.targetX, m.targetY, 38f, circleBorder)
-                canvas.drawText("5", m.targetX, m.targetY + 11f, labelPaint)
+                canvas.drawCircle(m.targetX, m.targetY, tgtR, targetPaint)
+                canvas.drawCircle(m.targetX, m.targetY, tgtR, circleBorder)
+                canvas.drawText("5", m.targetX, m.targetY + labelDy, labelPaint)
             }
 
             // 직접 5매치가 없을 때만 예상(setup) 수를 주황색으로 표시한다.
@@ -573,27 +599,26 @@ class SolverService : Service() {
                     for (pt in m.lineCoords) {
                         canvas.drawRect(pt.x - halfW, pt.y - halfH, pt.x + halfW, pt.y + halfH, lineBgPaint)
                     }
-                    canvas.drawCircle(m.sourceX, m.sourceY, 34f, sourcePaint)
-                    canvas.drawCircle(m.sourceX, m.sourceY, 34f, circleBorder)
-                    canvas.drawText("O", m.sourceX, m.sourceY + 11f, labelPaint)
+                    canvas.drawCircle(m.sourceX, m.sourceY, srcR, sourcePaint)
+                    canvas.drawCircle(m.sourceX, m.sourceY, srcR, circleBorder)
+                    canvas.drawText("O", m.sourceX, m.sourceY + labelDy, labelPaint)
 
                     canvas.drawLine(m.sourceX, m.sourceY, m.targetX, m.targetY, setupArrowPaint)
                     val ang = atan2((m.targetY - m.sourceY).toDouble(), (m.targetX - m.sourceX).toDouble())
-                    val aLen = 28f
                     val aAng = Math.PI / 6
                     val head = Path().apply {
                         moveTo(m.targetX, m.targetY)
-                        lineTo((m.targetX - aLen * cos(ang - aAng)).toFloat(), (m.targetY - aLen * sin(ang - aAng)).toFloat())
-                        lineTo((m.targetX - aLen * cos(ang + aAng)).toFloat(), (m.targetY - aLen * sin(ang + aAng)).toFloat())
+                        lineTo((m.targetX - headLen * cos(ang - aAng)).toFloat(), (m.targetY - headLen * sin(ang - aAng)).toFloat())
+                        lineTo((m.targetX - headLen * cos(ang + aAng)).toFloat(), (m.targetY - headLen * sin(ang + aAng)).toFloat())
                         close()
                     }
                     canvas.drawPath(head, setupArrowHeadPaint)
 
-                    canvas.drawCircle(m.targetX, m.targetY, 38f, setupTargetPaint)
-                    canvas.drawCircle(m.targetX, m.targetY, 38f, circleBorder)
-                    canvas.drawText("4", m.targetX, m.targetY + 11f, labelPaint)
+                    canvas.drawCircle(m.targetX, m.targetY, tgtR, setupTargetPaint)
+                    canvas.drawCircle(m.targetX, m.targetY, tgtR, circleBorder)
+                    canvas.drawText("4", m.targetX, m.targetY + labelDy, labelPaint)
 
-                    canvas.drawCircle(m.holeX, m.holeY, 20f, setupHolePaint)
+                    canvas.drawCircle(m.holeX, m.holeY, holeR, setupHolePaint)
                     canvas.drawLine(m.fillX, m.fillY, m.holeX, m.holeY, setupNextPaint)
                 }
             }
@@ -641,8 +666,8 @@ class SolverService : Service() {
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                x = 12
-                y = 40
+                x = 8
+                y = 36
             }
 
             controlView = object : LinearLayout(ctx) {
@@ -673,13 +698,19 @@ class SolverService : Service() {
             }.apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(Color.parseColor("#DC121212"))
-                setPadding(8, 6, 8, 6)
+                setPadding(panelDp(6), panelDp(4), panelDp(6), panelDp(4))
             }
 
             refreshControlUI()
             windowManager.addView(controlView, floatParams)
         }
     }
+
+    /** 패널 배율(panelScale)을 적용한 dp→px. 플로팅 패널 전용이라 설정/로그 대화상자에는 쓰지 않는다. */
+    private fun panelDp(dp: Int): Int =
+        (dp * panelScale * resources.displayMetrics.density).toInt().coerceAtLeast(1)
+
+    private fun panelText(sp: Float): Float = sp * panelScale
 
     private fun refreshControlUI() {
         val view = controlView ?: return
@@ -690,19 +721,54 @@ class SolverService : Service() {
             isGemRegisterMode, selectedGemColor, GemTemplateStore.baseCount(),
             useRemoteServer, isScanEnabled, showDebugDots,
             lastResult.rows, lastResult.cols, lastResult.moving,
-            lastResult.moves.size, lastResult.setupMoves.size
+            lastResult.moves.size, lastResult.setupMoves.size,
+            isPanelMini, isPanelMoreOpen, panelScale
         ).joinToString("|")
         if (signature == lastControlSignature && view.childCount > 0) return
         lastControlSignature = signature
         view.removeAllViews()
+        view.setPadding(panelDp(6), panelDp(4), panelDp(6), panelDp(4))
         val ctx = applicationContext
+
+        // v1.098: 미니 모드 — 상태 점과 🎛 아이콘만 남긴 작은 알약. 누르면 패널을 다시 펼친다.
+        if (isPanelMini && !isGemRegisterMode) {
+            val dotColor = when {
+                lastResult.moves.isNotEmpty() -> Color.parseColor("#FFE600")
+                lastResult.setupMoves.isNotEmpty() -> Color.parseColor("#FFB300")
+                isScanEnabled -> Color.parseColor("#69F0AE")
+                else -> Color.parseColor("#9E9E9E")
+            }
+            val pill = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(panelDp(6), panelDp(2), panelDp(6), panelDp(2))
+                setOnClickListener {
+                    isPanelMini = false
+                    refreshControlUI()
+                }
+            }
+            pill.addView(TextView(ctx).apply {
+                text = "●"
+                textSize = panelText(9f)
+                setTextColor(dotColor)
+                setPadding(0, 0, panelDp(3), 0)
+            })
+            pill.addView(TextView(ctx).apply {
+                text = "🎛"
+                textSize = panelText(12f)
+                setTextColor(Color.WHITE)
+            })
+            view.addView(pill)
+            floatParams?.let { try { windowManager.updateViewLayout(view, it) } catch (_: Exception) {} }
+            return
+        }
 
         if (isGemRegisterMode) {
             TextView(ctx).apply {
                 text = "💎 보드의 해당 색 젬을 터치 (${GemTemplateStore.baseCount()}/4)"
                 setTextColor(Color.YELLOW)
-                textSize = 10f
-                setPadding(4, 2, 4, 4)
+                textSize = panelText(10f)
+                setPadding(panelDp(3), panelDp(2), panelDp(3), panelDp(3))
             }.also { view.addView(it) }
 
             val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
@@ -713,11 +779,11 @@ class SolverService : Service() {
                 val sel = code == selectedGemColor
                 Button(ctx).apply {
                     text = (if (sel) "▶" else "") + name + (if (done) "✓" else "")
-                    textSize = 10f
+                    textSize = panelText(10f)
                     setPadding(0, 0, 0, 0)
                     setBackgroundColor(Color.parseColor(if (sel) "#FF00AA" else gemBg[code]))
                     setTextColor(Color.WHITE)
-                    layoutParams = LinearLayout.LayoutParams(dpToPx(42), dpToPx(30)).apply { setMargins(2, 0, 2, 0) }
+                    layoutParams = LinearLayout.LayoutParams(panelDp(38), panelDp(28)).apply { setMargins(panelDp(1), 0, panelDp(1), 0) }
                     setOnClickListener {
                         selectedGemColor = code
                         refreshControlUI()
@@ -728,14 +794,14 @@ class SolverService : Service() {
 
             val ctrlRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
-                setPadding(0, 4, 0, 0)
+                setPadding(0, panelDp(3), 0, 0)
             }
             Button(ctx).apply {
                 text = "초기화"
-                textSize = 10f
+                textSize = panelText(10f)
                 setBackgroundColor(Color.parseColor("#D32F2F"))
                 setTextColor(Color.WHITE)
-                layoutParams = LinearLayout.LayoutParams(0, dpToPx(28), 1f).apply { setMargins(2, 0, 2, 0) }
+                layoutParams = LinearLayout.LayoutParams(0, panelDp(26), 1f).apply { setMargins(panelDp(1), 0, panelDp(1), 0) }
                 setOnClickListener {
                     // 초기화는 UI 스레드에서 직접 지우면 안 된다.
                     // 백그라운드 스캔/미리보기 분석이 템플릿 Mat을 쓰는 중일
@@ -771,10 +837,10 @@ class SolverService : Service() {
             }.also { ctrlRow.addView(it) }
             Button(ctx).apply {
                 text = "완료"
-                textSize = 10f
+                textSize = panelText(10f)
                 setBackgroundColor(Color.parseColor("#2E7D32"))
                 setTextColor(Color.WHITE)
-                layoutParams = LinearLayout.LayoutParams(0, dpToPx(28), 1f).apply { setMargins(2, 0, 2, 0) }
+                layoutParams = LinearLayout.LayoutParams(0, panelDp(26), 1f).apply { setMargins(panelDp(1), 0, panelDp(1), 0) }
                 setOnClickListener { exitGemRegisterMode() }
             }.also { ctrlRow.addView(it) }
             view.addView(ctrlRow)
@@ -789,23 +855,26 @@ class SolverService : Service() {
         TextView(ctx).apply {
             text = "$modeTxt | $boardTxt | 💎${GemTemplateStore.baseCount()}/4 | $moveTxt"
             setTextColor(if (lastResult.moves.isNotEmpty()) Color.YELLOW else if (lastResult.setupMoves.isNotEmpty()) Color.parseColor("#FFB300") else Color.parseColor("#A5D6A7"))
-            textSize = 10f
-            setPadding(2, 0, 2, 4)
+            textSize = panelText(10f)
+            setPadding(panelDp(2), 0, panelDp(2), panelDp(2))
+            maxLines = 1
         }.also { view.addView(it) }
 
         val btnRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-        fun miniBtn(label: String, bg: String, onClick: () -> Unit): Button {
+        fun miniBtn(label: String, bg: String, widthDp: Int = 30, onClick: () -> Unit): Button {
             return Button(ctx).apply {
                 text = label
-                textSize = 9.5f
-                setPadding(2, 0, 2, 0)
+                textSize = panelText(9.5f)
+                setPadding(0, 0, 0, 0)
                 setBackgroundColor(Color.parseColor(bg))
                 setTextColor(Color.WHITE)
-                layoutParams = LinearLayout.LayoutParams(dpToPx(34), dpToPx(28)).apply { setMargins(1, 0, 1, 0) }
+                layoutParams = LinearLayout.LayoutParams(panelDp(widthDp), panelDp(26)).apply { setMargins(panelDp(1), 0, panelDp(1), 0) }
                 setOnClickListener { onClick() }
             }
         }
 
+        // v1.098: 자주 쓰는 3개 + '⋯'(서버·설정·업데이트) + 미니 모드 + 종료만 기본 줄에 둔다.
+        // 예전 7버튼(34dp) 한 줄에서 6버튼(30dp)으로 줄어 패널 폭이 약 36% 작아진다.
         btnRow.addView(miniBtn("💎", if (GemTemplateStore.isReady()) "#2E7D32" else "#8E24AA") { enterGemRegisterMode() })
         btnRow.addView(miniBtn(if (isScanEnabled) "⏸" else "▶", if (isScanEnabled) "#455A64" else "#2E7D32") {
             isScanEnabled = !isScanEnabled
@@ -817,25 +886,52 @@ class SolverService : Service() {
             overlayView?.invalidate()
             refreshControlUI()
         })
-        btnRow.addView(miniBtn(if (useRemoteServer) "OCI" else "폰", if (useRemoteServer) "#EF6C00" else "#37474F") {
-            if (!useRemoteServer && serverUrl.isBlank()) {
-                showServerDialog()
-            } else {
-                useRemoteServer = !useRemoteServer
-                saveSettings()
-                ZeroMistakeEngine.resetTemporal()
-                refreshControlUI()
-            }
+        btnRow.addView(miniBtn("⋯", if (isPanelMoreOpen) "#546E7A" else "#37474F") {
+            isPanelMoreOpen = !isPanelMoreOpen
+            refreshControlUI()
         })
-        btnRow.addView(miniBtn("⚙", "#5D4037") { showServerDialog() })
-        btnRow.addView(miniBtn("🔄", "#00695C") {
-            Toast.makeText(ctx, "업데이트 확인 중...", Toast.LENGTH_SHORT).show()
-            UpdateChecker.checkAndUpdate(ctx) { msg ->
-                mainHandler.post { Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show() }
-            }
+        btnRow.addView(miniBtn("–", "#455A64", widthDp = 26) {
+            isPanelMini = true
+            isPanelMoreOpen = false
+            Toast.makeText(ctx, "미니 모드 · 알약을 누르면 다시 펼쳐집니다", Toast.LENGTH_SHORT).show()
+            refreshControlUI()
         })
-        btnRow.addView(miniBtn("❌", "#C62828") { stopSelf() })
+        btnRow.addView(miniBtn("❌", "#C62828", widthDp = 28) { stopSelf() })
         view.addView(btnRow)
+
+        if (isPanelMoreOpen) {
+            val extraRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, panelDp(2), 0, 0)
+            }
+            fun extraBtn(label: String, bg: String, onClick: () -> Unit): Button = Button(ctx).apply {
+                text = label
+                textSize = panelText(9f)
+                setPadding(0, 0, 0, 0)
+                setBackgroundColor(Color.parseColor(bg))
+                setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(0, panelDp(24), 1f).apply { setMargins(panelDp(1), 0, panelDp(1), 0) }
+                setOnClickListener { onClick() }
+            }
+            extraRow.addView(extraBtn(if (useRemoteServer) "OCI" else "폰", if (useRemoteServer) "#EF6C00" else "#37474F") {
+                if (!useRemoteServer && serverUrl.isBlank()) {
+                    showServerDialog()
+                } else {
+                    useRemoteServer = !useRemoteServer
+                    saveSettings()
+                    ZeroMistakeEngine.resetTemporal()
+                    refreshControlUI()
+                }
+            })
+            extraRow.addView(extraBtn("⚙", "#5D4037") { showServerDialog() })
+            extraRow.addView(extraBtn("🔄", "#00695C") {
+                Toast.makeText(ctx, "업데이트 확인 중...", Toast.LENGTH_SHORT).show()
+                UpdateChecker.checkAndUpdate(ctx) { msg ->
+                    mainHandler.post { Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show() }
+                }
+            })
+            view.addView(extraRow)
+        }
 
         floatParams?.let { try { windowManager.updateViewLayout(view, it) } catch (_: Exception) {} }
     }
@@ -850,10 +946,53 @@ class SolverService : Service() {
                 setPadding(28, 24, 28, 24)
             }
             TextView(ctx).apply {
-                text = "🌐 오라클 AMD Micro 서버 주소"
+                text = "⚙ 설정"
                 setTextColor(Color.WHITE)
                 textSize = 14f
-                setPadding(0, 0, 0, 10)
+                setPadding(0, 0, 0, 8)
+            }.also { box.addView(it) }
+
+            // v1.098: 화면에 보이는 플로팅 패널 크기 프리셋 (초소형 0.78 / 소형 0.9(기본) / 표준 1.0)
+            TextView(ctx).apply {
+                text = "패널 크기 (화면에 보이는 크기)"
+                setTextColor(Color.parseColor("#B0BEC5"))
+                textSize = 11f
+                setPadding(0, 0, 0, 6)
+            }.also { box.addView(it) }
+            val sizeRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+            val sizePresets = listOf(0.78f to "초소형", 0.9f to "소형", 1.0f to "표준")
+            val sizeBtns = mutableListOf<Button>()
+            fun updateSizeButtons() {
+                sizePresets.forEachIndexed { i, (sc, _) ->
+                    val selected = kotlin.math.abs(panelScale - sc) < 0.01f
+                    sizeBtns[i].setBackgroundColor(Color.parseColor(if (selected) "#E91E63" else "#37474F"))
+                }
+            }
+            for ((sc, label) in sizePresets) {
+                val b = Button(ctx).apply {
+                    text = label
+                    textSize = 11f
+                    setTextColor(Color.WHITE)
+                    setPadding(0, 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(0, dpToPx(34), 1f).apply { setMargins(3, 0, 3, 0) }
+                    setOnClickListener {
+                        panelScale = sc
+                        saveSettings()
+                        refreshControlUI()
+                        updateSizeButtons()
+                    }
+                }
+                sizeBtns.add(b)
+                sizeRow.addView(b)
+            }
+            updateSizeButtons()
+            box.addView(sizeRow)
+
+            TextView(ctx).apply {
+                text = "🌐 오라클 AMD Micro 서버 주소 (OCI)"
+                setTextColor(Color.parseColor("#B0BEC5"))
+                textSize = 11f
+                setPadding(0, 12, 0, 6)
             }.also { box.addView(it) }
 
             val et = EditText(ctx).apply {
@@ -990,6 +1129,7 @@ class SolverService : Service() {
             .putBoolean("useRemote", useRemoteServer)
             .putString("serverUrl", serverUrl)
             .putString("serverToken", serverToken)
+            .putFloat("panelScale", panelScale)
             .apply()
     }
 
@@ -998,6 +1138,8 @@ class SolverService : Service() {
         useRemoteServer = p.getBoolean("useRemote", false)
         serverUrl = p.getString("serverUrl", "") ?: ""
         serverToken = p.getString("serverToken", "") ?: ""
+        // v1.098: 기본은 '소형'(0.9). 예전 버전에서 올라온 기기(저장값 없음)도 자동으로 작아진 패널을 쓴다.
+        panelScale = p.getFloat("panelScale", 0.9f).coerceIn(0.75f, 1.0f)
         RemoteSolverClient.token = serverToken
     }
 
